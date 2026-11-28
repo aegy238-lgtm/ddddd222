@@ -225,7 +225,8 @@ function resolveInside(baseDir: string, fileName: string): string | null {
 
 function writeVideoCodeModule(
   safeId: string,
-  mp4Path: string
+  mp4Path: string,
+  meta?: { name: string; price: string; category: string; createdAt: number }
 ): {
   codePath: string;
   embeddedInCode: boolean;
@@ -252,10 +253,19 @@ function writeVideoCodeModule(
   }
 
   const base64 = buf.toString('base64');
+  const metaLine = meta
+    ? `export const GIFT_META = ${JSON.stringify({
+        name: meta.name,
+        price: meta.price,
+        category: meta.category,
+        createdAt: meta.createdAt,
+      })};\n`
+    : '';
+
   const moduleContent = `// Auto-generated permanent encoded video module for gift "${safeId}"
 export const VIDEO_MIME = 'video/mp4';
 export const VIDEO_SHA256 = '${sha256}';
-export const VIDEO_BASE64 = '${base64}';
+${metaLine}export const VIDEO_BASE64 = '${base64}';
 `;
   atomicWriteFile(targetCodePath, moduleContent);
   return {
@@ -263,6 +273,33 @@ export const VIDEO_BASE64 = '${base64}';
     embeddedInCode: true,
     sha256,
   };
+}
+
+function extractMetaFromCodeFile(codeFilePath: string): {
+  name?: string;
+  price?: string;
+  category?: string;
+  createdAt?: number;
+} {
+  try {
+    const head = fs.readFileSync(codeFilePath, 'utf8').slice(0, 1200);
+    const match = head.match(/export const GIFT_META = (\{[^\n]+\});/);
+    if (!match) return {};
+    const parsed = JSON.parse(match[1]) as {
+      name?: unknown;
+      price?: unknown;
+      category?: unknown;
+      createdAt?: unknown;
+    };
+    return {
+      name: typeof parsed.name === 'string' ? parsed.name : undefined,
+      price: typeof parsed.price === 'string' ? parsed.price : undefined,
+      category: typeof parsed.category === 'string' ? parsed.category : undefined,
+      createdAt: typeof parsed.createdAt === 'number' ? parsed.createdAt : undefined,
+    };
+  } catch {
+    return {};
+  }
 }
 
 function writeGiftsCatalog(gifts: GiftItem[]): void {
@@ -314,44 +351,118 @@ export const VIDEO_CODE_LOADERS: Record<string, () => Promise<EmbeddedVideoCodeM
   atomicWriteFile(GIFTS_TS_PATH, tsContent);
 }
 
-function syncExistingGiftsOnStartup(): void {
+async function syncExistingGiftsOnStartup(): Promise<void> {
   const existing = readGiftsCatalog();
-  if (existing.length === 0) return;
-
+  const byId = new Map<string, GiftItem>();
   let changed = false;
-  const synced: GiftItem[] = existing.map((gift) => {
-    const normalizedBase: GiftItem = {
+
+  // Keep only catalog entries that actually have a backing mp4 or code module
+  for (const gift of existing) {
+    if (!SAFE_GIFT_ID_RE.test(gift.id)) continue;
+    const mp4Path = resolveInside(PUBLIC_GIFTS_DIR, `${gift.id}.mp4`);
+    const codeFile = resolveInside(VIDEOS_CODE_DIR, `${gift.id}.ts`);
+    const hasMp4 = Boolean(mp4Path && fs.existsSync(mp4Path));
+    const hasCode = Boolean(codeFile && fs.existsSync(codeFile));
+
+    if (!hasMp4 && !hasCode) {
+      changed = true;
+      continue;
+    }
+
+    const normalized: GiftItem = {
       ...gift,
       codePath: typeof gift.codePath === 'string' ? gift.codePath : '',
       embeddedInCode: Boolean(gift.embeddedInCode),
     };
-    if (gift.codePath === undefined || gift.embeddedInCode === undefined) {
+
+    if (hasMp4 && mp4Path && (!normalized.embeddedInCode || !hasCode)) {
+      const codeResult = writeVideoCodeModule(gift.id, mp4Path, {
+        name: normalized.name,
+        price: normalized.price,
+        category: normalized.category,
+        createdAt: normalized.createdAt || Date.now(),
+      });
+      normalized.codePath = codeResult.codePath;
+      normalized.embeddedInCode = codeResult.embeddedInCode;
+      normalized.sha256 = codeResult.sha256;
       changed = true;
     }
 
-    if (!SAFE_GIFT_ID_RE.test(gift.id)) return normalizedBase;
-    const mp4Path = resolveInside(PUBLIC_GIFTS_DIR, `${gift.id}.mp4`);
-    const codeFile = resolveInside(VIDEOS_CODE_DIR, `${gift.id}.ts`);
-    if (
-      mp4Path &&
-      fs.existsSync(mp4Path) &&
-      (!normalizedBase.embeddedInCode || !codeFile || !fs.existsSync(codeFile))
-    ) {
-      const codeResult = writeVideoCodeModule(gift.id, mp4Path);
-      changed = true;
-      return {
-        ...normalizedBase,
-        codePath: codeResult.codePath,
-        embeddedInCode: codeResult.embeddedInCode,
-        sha256: codeResult.sha256,
-        compressionLevel: gift.compressionLevel || 'balanced',
-      };
-    }
-    return normalizedBase;
-  });
+    byId.set(gift.id, normalized);
+  }
 
-  if (changed || !fs.readFileSync(GIFTS_TS_PATH, 'utf8').includes(synced[0].id)) {
-    writeGiftsCatalog(synced);
+  // Self-heal: recover any .mp4 files in public/gifts/ missing from gifts.json
+  const diskMp4Files = fs
+    .readdirSync(PUBLIC_GIFTS_DIR)
+    .filter((f) => f.endsWith('.mp4'))
+    .sort();
+
+  let recoveredIndex = byId.size;
+  for (const fileName of diskMp4Files) {
+    const id = fileName.slice(0, -4);
+    if (!SAFE_GIFT_ID_RE.test(id) || byId.has(id)) continue;
+
+    const mp4Path = resolveInside(PUBLIC_GIFTS_DIR, fileName);
+    if (!mp4Path) continue;
+
+    const codeFile = resolveInside(VIDEOS_CODE_DIR, `${id}.ts`);
+    const savedMeta = codeFile && fs.existsSync(codeFile) ? extractMetaFromCodeFile(codeFile) : {};
+    const stats = fs.statSync(mp4Path);
+    let width = 360;
+    let height = 640;
+    let durationSec = 0;
+
+    try {
+      const probed = await probeVideo(mp4Path);
+      width = probed.width;
+      height = probed.height;
+      durationSec = probed.durationSec;
+    } catch {
+      // Keep safe defaults if probe fails
+    }
+
+    recoveredIndex += 1;
+    const recoveredName = savedMeta.name || `هدية مميزة ${recoveredIndex}`;
+    const recoveredPrice = savedMeta.price ?? '';
+    const recoveredCategory = savedMeta.category || 'هدايا';
+    const recoveredCreatedAt = savedMeta.createdAt || Math.round(stats.mtimeMs);
+
+    const codeResult = writeVideoCodeModule(id, mp4Path, {
+      name: recoveredName,
+      price: recoveredPrice,
+      category: recoveredCategory,
+      createdAt: recoveredCreatedAt,
+    });
+
+    byId.set(id, {
+      id,
+      name: recoveredName,
+      price: recoveredPrice,
+      category: recoveredCategory,
+      videoUrl: `/gifts/${fileName}`,
+      codePath: codeResult.codePath,
+      embeddedInCode: codeResult.embeddedInCode,
+      sha256: codeResult.sha256,
+      compressionLevel: 'ultra',
+      originalSize: stats.size,
+      compressedSize: stats.size,
+      savingsPercent: 0,
+      width,
+      height,
+      durationSec,
+      formatMode: width === 640 && height === 800 ? 'portrait-4-5' : 'auto',
+      createdAt: recoveredCreatedAt,
+    });
+    changed = true;
+  }
+
+  const finalList = Array.from(byId.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+
+  const currentTs = fs.existsSync(GIFTS_TS_PATH) ? fs.readFileSync(GIFTS_TS_PATH, 'utf8') : '';
+  const tsMissingAny = finalList.some((g) => !currentTs.includes(g.id));
+
+  if (changed || tsMissingAny || (finalList.length === 0 && existing.length > 0)) {
+    writeGiftsCatalog(finalList);
   }
 }
 
@@ -429,9 +540,9 @@ async function compressAndFormatVideo(
     '-crf',
     isUltra ? '35' : '30',
     '-maxrate',
-    isUltra ? '260k' : '850k',
+    isUltra ? '250k' : '850k',
     '-bufsize',
-    isUltra ? '520k' : '1700k',
+    isUltra ? '500k' : '1700k',
     '-profile:v',
     'main',
     '-pix_fmt',
@@ -600,7 +711,7 @@ function withWriteLock<T>(task: () => Promise<T>): Promise<T> {
 }
 
 async function startServer(): Promise<void> {
-  syncExistingGiftsOnStartup();
+  await syncExistingGiftsOnStartup();
 
   const app = express();
   app.disable('x-powered-by');
@@ -716,6 +827,68 @@ async function startServer(): Promise<void> {
     });
   });
 
+  app.patch('/api/gifts/:id', requireAdmin, async (req, res) => {
+    const id = req.params.id;
+    if (!SAFE_GIFT_ID_RE.test(id)) {
+      res.status(400).json({ error: 'معرّف الهدية غير صالح.' });
+      return;
+    }
+
+    const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const rawCategory = typeof req.body?.category === 'string' ? req.body.category.trim() : '';
+    const rawPrice = typeof req.body?.price === 'string' ? req.body.price.trim() : '';
+
+    if (!rawName || rawName.length > 100) {
+      res.status(400).json({ error: 'اكتب اسم الهدية (بحد أقصى 100 حرف).' });
+      return;
+    }
+    if (rawCategory.length > 60) {
+      res.status(400).json({ error: 'التصنيف طويل جدًا (الحد الأقصى 60 حرفًا).' });
+      return;
+    }
+    if (rawPrice !== '') {
+      const parsed = Number(rawPrice);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        res.status(400).json({ error: 'راجع السعر المدخل.' });
+        return;
+      }
+    }
+
+    try {
+      const updated = await withWriteLock(async () => {
+        const current = readGiftsCatalog();
+        const target = current.find((g) => g.id === id);
+        if (!target) return null;
+
+        const next = current.map((g) =>
+          g.id === id ? { ...g, name: rawName, price: rawPrice, category: rawCategory } : g
+        );
+
+        const mp4Path = resolveInside(PUBLIC_GIFTS_DIR, `${id}.mp4`);
+        if (mp4Path && fs.existsSync(mp4Path)) {
+          writeVideoCodeModule(id, mp4Path, {
+            name: rawName,
+            price: rawPrice,
+            category: rawCategory,
+            createdAt: target.createdAt || Date.now(),
+          });
+        }
+
+        writeGiftsCatalog(next);
+        return next;
+      });
+
+      if (!updated) {
+        res.status(404).json({ error: 'الهدية غير موجودة.' });
+        return;
+      }
+      res.json({ gifts: updated });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'تعذر تحديث بيانات الهدية.';
+      res.status(500).json({ error: message });
+    }
+  });
+
   app.get('/api/export-html', requireAdmin, (_req, res) => {
     const gifts = readGiftsCatalog();
     const html = buildStandaloneEmbeddedHtml(gifts);
@@ -745,7 +918,7 @@ async function startServer(): Promise<void> {
 
           const tmpOut = path.resolve(TMP_UPLOAD_DIR, `recomp_${gift.id}.mp4`);
           try {
-            await compressAndFormatVideo(publicPath, tmpOut, gift.formatMode || 'portrait-4-5', 'ultra');
+            await compressAndFormatVideo(publicPath, tmpOut, gift.formatMode || 'auto', 'ultra');
             const outStats = fs.statSync(tmpOut);
             const beforeSize = fs.statSync(publicPath).size;
             const originalBaseline = Math.max(gift.originalSize || beforeSize, beforeSize);
@@ -758,7 +931,12 @@ async function startServer(): Promise<void> {
                 if (distPath) fs.copyFileSync(publicPath, distPath);
               }
               const meta = await probeVideo(publicPath);
-              const codeResult = writeVideoCodeModule(gift.id, publicPath);
+              const codeResult = writeVideoCodeModule(gift.id, publicPath, {
+                name: gift.name,
+                price: gift.price,
+                category: gift.category,
+                createdAt: gift.createdAt || Date.now(),
+              });
               const savingsPercent =
                 originalBaseline > 0
                   ? Math.max(0, Math.round(((originalBaseline - outStats.size) / originalBaseline) * 100))
@@ -778,7 +956,12 @@ async function startServer(): Promise<void> {
                 durationSec: meta.durationSec,
               });
             } else {
-              const codeResult = writeVideoCodeModule(gift.id, publicPath);
+              const codeResult = writeVideoCodeModule(gift.id, publicPath, {
+                name: gift.name,
+                price: gift.price,
+                category: gift.category,
+                createdAt: gift.createdAt || Date.now(),
+              });
               updated.push({
                 ...gift,
                 codePath: codeResult.codePath,
@@ -890,7 +1073,13 @@ async function startServer(): Promise<void> {
             }
           }
 
-          const codeResult = writeVideoCodeModule(safeId, targetPublicPath);
+          const createdAt = Date.now();
+          const codeResult = writeVideoCodeModule(safeId, targetPublicPath, {
+            name: rawName,
+            price: rawPrice,
+            category: rawCategory,
+            createdAt,
+          });
 
           const savingsPercent =
             originalSize > 0
@@ -914,7 +1103,7 @@ async function startServer(): Promise<void> {
             height: outputMeta.height,
             durationSec: outputMeta.durationSec,
             formatMode,
-            createdAt: Date.now(),
+            createdAt,
           };
 
           const updatedGifts = await withWriteLock(async () => {

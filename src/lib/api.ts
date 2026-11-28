@@ -196,3 +196,23 @@ export async function removeGift(id: string, token: string): Promise<GiftItem[]>
   }
   return data.gifts;
 }
+
+export async function updateGiftMetadata(
+  id: string,
+  payload: { name: string; price: string; category: string },
+  token: string
+): Promise<GiftItem[]> {
+  const res = await fetch(`/api/gifts/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json().catch(() => ({}))) as { gifts?: GiftItem[]; error?: string };
+  if (!res.ok || !Array.isArray(data.gifts)) {
+    throw new Error(data.error || 'تعذر تحديث بيانات الهدية.');
+  }
+  return data.gifts;
+}

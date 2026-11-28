@@ -7,6 +7,7 @@ import {
   Lock,
   LogOut,
   Minimize2,
+  Pencil,
   Square,
   Trash2,
   Upload,
@@ -21,6 +22,7 @@ import {
   recompressAllGifts,
   removeGift,
   setupAdminPasscode,
+  updateGiftMetadata,
   uploadAndEmbedGift,
   type AdminStatus,
   type GiftCodePreview,
@@ -105,6 +107,11 @@ export function AdminModal({
   const [loadingCodeId, setLoadingCodeId] = useState<string | null>(null);
   const [isExporting, setIsExporting] = useState(false);
   const [isRecompressing, setIsRecompressing] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editPrice, setEditPrice] = useState('');
+  const [editCategory, setEditCategory] = useState('');
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const cancelBatchRef = useRef(false);
@@ -112,6 +119,7 @@ export function AdminModal({
   useEffect(() => {
     if (!isOpen) {
       setConfirmDeleteId(null);
+      setEditingId(null);
       setAuthError('');
       setCodePreviewId(null);
       setCodePreview(null);
@@ -407,6 +415,30 @@ export function AdminModal({
       setStatus(err instanceof Error ? err.message : 'تعذر عرض الكود.');
     } finally {
       setLoadingCodeId(null);
+    }
+  };
+
+  const handleSaveEdit = async (id: string) => {
+    if (!adminToken) return;
+    const trimmed = editName.trim();
+    if (!trimmed) {
+      setStatus('اكتب اسم الهدية.');
+      return;
+    }
+    setIsSavingEdit(true);
+    try {
+      const updated = await updateGiftMetadata(
+        id,
+        { name: trimmed, price: editPrice.trim(), category: editCategory.trim() },
+        adminToken
+      );
+      onGiftsUpdated(updated);
+      setEditingId(null);
+      setStatus(`تم تحديث بيانات «${trimmed}» وحفظها داخل الكود.`);
+    } catch (err) {
+      setStatus(err instanceof Error ? err.message : 'تعذر تحديث الهدية.');
+    } finally {
+      setIsSavingEdit(false);
     }
   };
 
@@ -867,6 +899,7 @@ export function AdminModal({
                     {gifts.map((g) => {
                       const isConfirming = confirmDeleteId === g.id;
                       const isDeleting = deletingId === g.id;
+                      const isEditing = editingId === g.id;
                       const isShowingCode = codePreviewId === g.id && codePreview;
 
                       return (
@@ -911,15 +944,36 @@ export function AdminModal({
 
                             <div className="flex items-center gap-1.5 shrink-0">
                               {!isConfirming ? (
-                                <button
-                                  type="button"
-                                  disabled={loadingCodeId === g.id || isBusy}
-                                  onClick={() => handleToggleCodePreview(g.id)}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#242229] hover:bg-[#312e38] border border-[#514a52] text-[#f3d99a] text-xs font-bold transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
-                                >
-                                  <Code2 className="w-3.5 h-3.5" />
-                                  <span>{codePreviewId === g.id ? 'إخفاء الكود' : 'عرض الكود'}</span>
-                                </button>
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => {
+                                      if (isEditing) {
+                                        setEditingId(null);
+                                      } else {
+                                        setEditingId(g.id);
+                                        setEditName(g.name);
+                                        setEditPrice(g.price || '');
+                                        setEditCategory(g.category || '');
+                                      }
+                                    }}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#242229] hover:bg-[#312e38] border border-[#514a52] text-[#e8d6af] text-xs font-bold transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+                                  >
+                                    <Pencil className="w-3.5 h-3.5" />
+                                    <span>{isEditing ? 'إلغاء' : 'تعديل'}</span>
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    disabled={loadingCodeId === g.id || isBusy}
+                                    onClick={() => handleToggleCodePreview(g.id)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#242229] hover:bg-[#312e38] border border-[#514a52] text-[#f3d99a] text-xs font-bold transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+                                  >
+                                    <Code2 className="w-3.5 h-3.5" />
+                                    <span>{codePreviewId === g.id ? 'إخفاء' : 'الكود'}</span>
+                                  </button>
+                                </>
                               ) : null}
 
                               {isConfirming ? (
@@ -954,6 +1008,44 @@ export function AdminModal({
                               )}
                             </div>
                           </div>
+
+                          {isEditing ? (
+                            <div className="border-t border-[#39333a] bg-[#16151b] p-2.5 flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                              <input
+                                type="text"
+                                maxLength={100}
+                                value={editName}
+                                onChange={(e) => setEditName(e.target.value)}
+                                placeholder="اسم الهدية"
+                                className="flex-1 bg-[#101015] text-white border border-[#4b444c] focus:border-[#d8b56b] focus:outline-none rounded-lg px-2.5 py-1.5 text-xs font-semibold"
+                              />
+                              <input
+                                type="text"
+                                maxLength={60}
+                                value={editCategory}
+                                onChange={(e) => setEditCategory(e.target.value)}
+                                placeholder="التصنيف"
+                                className="sm:w-28 bg-[#101015] text-white border border-[#4b444c] focus:border-[#d8b56b] focus:outline-none rounded-lg px-2.5 py-1.5 text-xs"
+                              />
+                              <input
+                                type="number"
+                                min="0"
+                                step="0.01"
+                                value={editPrice}
+                                onChange={(e) => setEditPrice(e.target.value)}
+                                placeholder="السعر $"
+                                className="sm:w-20 bg-[#101015] text-white border border-[#4b444c] focus:border-[#d8b56b] focus:outline-none rounded-lg px-2.5 py-1.5 text-xs tabular-nums"
+                              />
+                              <button
+                                type="button"
+                                disabled={isSavingEdit}
+                                onClick={() => handleSaveEdit(g.id)}
+                                className="gold-btn px-3 py-1.5 rounded-lg text-xs font-extrabold cursor-pointer whitespace-nowrap disabled:opacity-60"
+                              >
+                                {isSavingEdit ? 'جارٍ الحفظ...' : 'حفظ'}
+                              </button>
+                            </div>
+                          ) : null}
 
                           {isShowingCode ? (
                             <div className="border-t border-[#39333a] bg-[#0a0a0e] p-2.5">
