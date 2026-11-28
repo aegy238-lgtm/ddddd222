@@ -14,7 +14,7 @@ export default defineConfig(() => {
       // in production builds. Do not remove.
       {
         name: 'copy-unbundled-src-assets',
-        apply: 'build',
+        apply: 'build' as const,
         closeBundle(error?: Error): void {
           if (error) {
             return;
@@ -28,6 +28,17 @@ export default defineConfig(() => {
         },
       },
     ],
+    esbuild: {
+      drop: ['console', 'debugger'] as Array<'console' | 'debugger'>,
+      legalComments: 'none' as const,
+    },
+    build: {
+      target: 'es2022',
+      minify: 'esbuild' as const,
+      cssMinify: true,
+      sourcemap: false,
+      reportCompressedSize: false,
+    },
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),
