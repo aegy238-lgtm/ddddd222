@@ -1,0 +1,6 @@
+{
+  "name": "FAVO GIFTS STORE",
+  "description": "معرض الهدايا الرقمية المتحركة — شاهد وأدر مجموعة هدايا FAVO GIFTS بصيغة MP4 مباشرة من جهازك.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

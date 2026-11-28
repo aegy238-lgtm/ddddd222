@@ -1,0 +1,55 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --bg: #0b0b0e;
+    --panel: #17161b;
+    --gold: #d8b56b;
+    --gold2: #f3d99a;
+    --line: #39333a;
+    --muted: #aaa39a;
+  }
+
+  * {
+    box-sizing: border-box;
+  }
+
+  html {
+    background-color: #09090c;
+    color: #f7f2e8;
+    font-family: 'Cairo', system-ui, -apple-system, sans-serif;
+    scroll-behavior: smooth;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background: radial-gradient(ellipse at 50% -20%, #302619, #111116 48%, #09090c);
+    color: #f7f2e8;
+    -webkit-font-smoothing: antialiased;
+  }
+}
+
+.font-brand {
+  font-family: 'Cinzel', 'Cairo', serif;
+}
+
+.gold-btn {
+  border: 1px solid #947541;
+  background: linear-gradient(130deg, #e7c982, #b48a42);
+  color: #17120a;
+}
+
+.gold-btn:hover:not(:disabled) {
+  background: linear-gradient(130deg, #f1d798, #c4984d);
+}
+
+.hero-surface {
+  border: 1px solid #735a32;
+  background: linear-gradient(115deg, #342919, #17151a 70%);
+}
+
+.gift-card-surface {
+  border: 1px solid var(--line);
+  background: linear-gradient(145deg, #211f24, #121217);
+}

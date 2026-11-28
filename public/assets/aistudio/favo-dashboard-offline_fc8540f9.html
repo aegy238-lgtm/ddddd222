@@ -1,0 +1,156 @@
+<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0b0b0e"><title>FAVO GIFTS STORE</title>
+<style>
+:root{--bg:#0b0b0e;--panel:#17161b;--gold:#d8b56b;--gold2:#f3d99a;--line:#39333a;--muted:#aaa39a}*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 50% -20%,#302619,#111116 48%,#09090c);color:#f7f2e8;font-family:system-ui,sans-serif;min-height:100vh}header{position:sticky;top:0;background:#0c0c0eee;border-bottom:1px solid #514027;z-index:3}.wrap{width:min(1150px,calc(100% - 28px));margin:auto}.top{display:flex;justify-content:space-between;align-items:center;padding:15px 0;gap:10px}.brand{font-weight:950;color:var(--gold2);font-size:22px;letter-spacing:1px}.sub{font-size:10px;letter-spacing:3px;color:#aaa}button{border:1px solid #947541;background:linear-gradient(130deg,#e7c982,#b48a42);color:#17120a;padding:11px 15px;border-radius:11px;font-weight:800;cursor:pointer}button.secondary{background:#242229;color:#eee;border-color:#514a52}input{width:100%;background:#101015;color:white;border:1px solid #4b444c;border-radius:10px;padding:12px;font:inherit}.hero{margin:24px 0;padding:30px;border:1px solid #735a32;border-radius:22px;background:linear-gradient(115deg,#342919,#17151a 70%)}.eyebrow{font-size:12px;color:var(--gold);letter-spacing:3px}.hero h1{font-size:clamp(27px,5vw,44px);margin:10px 0}.hero p{color:#d1c8ba;line-height:1.8;margin:0}.head{display:flex;justify-content:space-between;align-items:center;margin:25px 0 13px}.muted{color:var(--muted);font-size:13px}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(205px,1fr));gap:15px;margin-bottom:35px}.card{border:1px solid var(--line);border-radius:16px;overflow:hidden;background:linear-gradient(145deg,#211f24,#121217)}.media{aspect-ratio:4/5;background:#050507}.media video{width:100%;height:100%;object-fit:contain}.info{padding:12px}.price{color:var(--gold2);font-weight:800;margin-top:7px}.empty{border:1px solid #66502d;padding:15px;border-radius:12px;color:#e6d4ac}.hidden{display:none!important}dialog{width:min(600px,calc(100% - 20px));padding:0;border:1px solid #735a32;border-radius:17px;background:#17161b;color:#fff;max-height:90vh}dialog::backdrop{background:#000b;backdrop-filter:blur(4px)}.dh{padding:15px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center}.db{padding:16px;display:grid;gap:12px;max-height:75vh;overflow:auto}.field label{display:block;font-size:13px;color:#d1c3a7;margin-bottom:6px}.notice{padding:11px;background:#292116;border:1px solid #66502d;border-radius:10px;color:#e8d6af;font-size:12px;line-height:1.7}.adminrow{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:10px;background:#111116;border:1px solid var(--line);border-radius:10px}.adminrow button{padding:7px 10px}.status{font-size:13px;color:var(--gold2);min-height:20px}footer{text-align:center;color:#89837a;border-top:1px solid #302a25;padding:23px;font-size:12px}@media(max-width:520px){.grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.media{aspect-ratio:3/4}.hero{padding:23px}.brand{font-size:18px}}
+
+button:disabled{cursor:wait;opacity:.65}dialog{max-height:90vh;overflow:auto}
+</style></head><body>
+<header><div class="wrap top"><div><div class="brand">FAVO GIFTS</div><div class="sub">DIGITAL GIFT COLLECTION</div></div><button id="openAdmin">لوحة الإدارة</button></div></header>
+<main class="wrap"><section class="hero"><div class="eyebrow">PREMIUM DIGITAL GIFTS</div><h1>اكتشف عالم الهدايا</h1><p>شاهد مجموعة الهدايا المتحركة مباشرة. يظهر آخر تحديث للمعرض تلقائيًا.</p></section>
+<div class="head"><div><b style="font-size:21px">معرض الهدايا</b><div class="muted">فيديوهات MP4 · مشاهدة مباشرة</div></div><span class="muted" id="count">0 هدية</span></div>
+<input id="search" placeholder="ابحث عن هدية..." aria-label="بحث" style="margin-bottom:15px">
+<section id="gallery" class="grid"></section><div id="empty" class="empty hidden">لا توجد هدايا منشورة حتى الآن.</div></main><footer>FAVO GIFTS STORE · PREMIUM COLLECTION</footer>
+<dialog id="admin"><div class="dh"><b style="color:var(--gold2)">إدارة المتجر</b><button class="secondary" id="closeAdmin">إغلاق</button></div><div class="db">
+<div id="panel" class="hidden"><div class="notice">ارفع فيديو MP4 واكتب بياناته ثم اضغط «نشر الهدية». سيتم حفظ الفيديو وبيانات الهدية في هذا الجهاز مباشرة وتحديث المعرض فورًا — من غير خادم ولا كلمة سر.</div>
+<div class="field"><label>اسم الهدية</label><input id="name" maxlength="100" placeholder="مثال: التاج الملكي"></div>
+<div class="field"><label>السعر بالدولار (اختياري)</label><input id="price" type="number" min="0" step=".01" placeholder="10"></div>
+<div class="field"><label>التصنيف</label><input id="category" maxlength="60" placeholder="ملكي"></div>
+<div class="field"><label>فيديو MP4 (حتى 200 MB)</label><input id="video" type="file" accept="video/mp4,.mp4"></div>
+<div class="status" id="status" role="status"></div><button id="publish" style="width:100%">نشر الهدية الآن</button><b>الهدايا المنشورة</b><div id="adminList"></div></div></div></dialog>
+<script>
+const $ = id => document.getElementById(id);
+let gifts = [], db = null, memStore = null, objectURLs = {};
+function auth(on) {
+  $('panel').classList.toggle('hidden', !on);
+}
+function openDB() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open('favo-gifts', 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('gifts', { keyPath: 'id' });
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || Error('تعذر فتح التخزين المحلي.'));
+  });
+}
+function dbPut(record) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('gifts', 'readwrite');
+    tx.objectStore('gifts').put(record);
+    tx.oncomplete = resolve;
+    tx.onerror = () => reject(tx.error);
+  });
+}
+function dbAll() {
+  return new Promise((resolve, reject) => {
+    const req = db.transaction('gifts').objectStore('gifts').getAll();
+    req.onsuccess = () => resolve(req.result || []);
+    req.onerror = () => reject(req.error);
+  });
+}
+function dbDelete(id) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('gifts', 'readwrite');
+    tx.objectStore('gifts').delete(id);
+    tx.oncomplete = resolve;
+    tx.onerror = () => reject(tx.error);
+  });
+}
+function videoURL(g) {
+  if (objectURLs[g.id]) return objectURLs[g.id];
+  if (g.video instanceof Blob) return objectURLs[g.id] = URL.createObjectURL(g.video);
+  return '';
+}
+function el(tag, text, klass) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (klass) node.className = klass;
+  return node;
+}
+function renderGallery() {
+  const q = $('search').value.trim().toLowerCase();
+  const shown = gifts.filter(g => [g.name, g.category].some(s => (s || '').toLowerCase().includes(q)));
+  $('count').textContent = gifts.length + ' هدية';
+  $('empty').classList.toggle('hidden', shown.length > 0);
+  $('empty').textContent = q ? 'مفيش هدايا مطابقة للبحث.' : 'لا توجد هدايا منشورة حتى الآن.';
+  $('gallery').replaceChildren(...shown.map(g => {
+    const card = el('article', undefined, 'card'), info = el('div', undefined, 'info');
+    const src = videoURL(g);
+    if (src) {
+      const media = el('div', undefined, 'media'), video = el('video');
+      video.controls = true; video.playsInline = true; video.preload = 'metadata';
+      video.src = src;
+      media.append(video);
+      card.append(media);
+    }
+    info.append(el('b', g.name), el('div', g.category || 'هدايا', 'muted'));
+    if (g.price != null && g.price !== '') info.append(el('div', '$' + Number(g.price).toFixed(2), 'price'));
+    card.append(info);
+    return card;
+  }));
+}
+function renderAdmin() {
+  $('adminList').replaceChildren(...gifts.map(g => {
+    const row = el('div', undefined, 'adminrow'), details = el('div'), button = el('button', 'حذف', 'secondary');
+    details.append(el('b', g.name), el('div', g.category || '', 'muted'));
+    button.dataset.del = g.id;
+    row.append(details, button);
+    return row;
+  }));
+  if (!gifts.length) $('adminList').append(el('p', 'لا توجد هدايا منشورة.', 'muted'));
+}
+async function load() {
+  try {
+    if (db) gifts = await dbAll();
+    else if (memStore) gifts = memStore;
+    renderAdmin();
+    renderGallery();
+  } catch (e) {
+    $('empty').textContent = e.message;
+    $('empty').classList.remove('hidden');
+  }
+}
+$('search').oninput = renderGallery;
+$('openAdmin').onclick = () => {
+  $('admin').showModal();
+  auth(true);
+};
+$('closeAdmin').onclick = () => $('admin').close();
+$('publish').onclick = async () => {
+  const f = $('video').files[0];
+  if (!f || !f.name.toLowerCase().endsWith('.mp4')) { $('status').textContent = 'اختر فيديو MP4.'; return; }
+  if (f.size > 200 * 1024 * 1024) { $('status').textContent = 'الحد الأقصى للفيديو 200 ميجابايت.'; return; }
+  if (!$('name').value.trim() || !$('price').checkValidity()) { $('status').textContent = 'اكتب اسم الهدية وراجع السعر إن أضفته.'; return; }
+  const record = {
+    id: 'g' + Date.now(),
+    name: $('name').value.trim(),
+    price: $('price').value,
+    category: $('category').value.trim(),
+    video: f
+  };
+  $('status').textContent = 'جارٍ حفظ الهدية...';
+  $('publish').disabled = true;
+  try {
+    if (db) await dbPut(record); else memStore.push(record);
+    for (const field of ['name', 'price', 'category', 'video']) $(field).value = '';
+    $('status').textContent = 'تم نشر «' + record.name + '».';
+    await load();
+  } catch (e) { $('status').textContent = e.message; }
+  finally { $('publish').disabled = false; }
+};
+$('adminList').onclick = async e => {
+  const button = e.target.closest('button[data-del]');
+  if (!button || !confirm('هل تريد حذف هذه الهدية والفيديو؟')) return;
+  button.disabled = true;
+  try {
+    if (db) await dbDelete(button.dataset.del);
+    else memStore = memStore.filter(g => g.id !== button.dataset.del);
+    if (objectURLs[button.dataset.del]) { URL.revokeObjectURL(objectURLs[button.dataset.del]); delete objectURLs[button.dataset.del]; }
+    $('status').textContent = 'تم حذف الهدية.';
+    await load();
+  } catch (err) { $('status').textContent = err.message; }
+  finally { button.disabled = false; }
+};
+(async () => {
+  try { db = await openDB(); } catch (e) { memStore = []; }
+  await load();
+})();
+
+</script></body></html>
