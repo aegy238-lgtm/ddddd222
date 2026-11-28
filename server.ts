@@ -25,7 +25,7 @@ const VIDEOS_CODE_DIR = path.resolve(ROOT_DIR, 'src', 'data', 'videos');
 const ADMIN_HASH_PATH = path.resolve(ROOT_DIR, '.favo-admin.hash.json');
 
 const MAX_VIDEO_BYTES = 200 * 1024 * 1024;
-const MAX_CODE_EMBED_BYTES = 18 * 1024 * 1024;
+const MAX_CODE_EMBED_BYTES = 20 * 1024 * 1024;
 const TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
 const PORT = Number(process.env.PORT) || 3000;
 const SESSION_SECRET =
@@ -36,6 +36,7 @@ const SESSION_SECRET =
 const SAFE_GIFT_ID_RE = /^g[a-zA-Z0-9_-]{4,40}$/;
 
 type VideoFormatMode = 'auto' | 'portrait-4-5';
+type CompressionLevel = 'ultra' | 'balanced';
 
 interface GiftItem {
   id: string;
@@ -45,6 +46,8 @@ interface GiftItem {
   videoUrl: string;
   codePath: string;
   embeddedInCode: boolean;
+  sha256?: string;
+  compressionLevel?: CompressionLevel;
   originalSize: number;
   compressedSize: number;
   savingsPercent: number;
@@ -211,29 +214,54 @@ function atomicWriteFile(targetPath: string, content: string): void {
   fs.renameSync(tmpPath, targetPath);
 }
 
-function writeVideoCodeModule(safeId: string, mp4Path: string): {
+function resolveInside(baseDir: string, fileName: string): string | null {
+  const normalizedBase = path.resolve(baseDir);
+  const resolved = path.resolve(normalizedBase, fileName);
+  if (!resolved.startsWith(normalizedBase + path.sep)) {
+    return null;
+  }
+  return resolved;
+}
+
+function writeVideoCodeModule(
+  safeId: string,
+  mp4Path: string
+): {
   codePath: string;
   embeddedInCode: boolean;
+  sha256: string;
 } {
-  const stats = fs.statSync(mp4Path);
-  if (stats.size > MAX_CODE_EMBED_BYTES) {
-    return { codePath: `public/gifts/${safeId}.mp4`, embeddedInCode: false };
+  const buf = fs.readFileSync(mp4Path);
+  const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+
+  if (buf.length > MAX_CODE_EMBED_BYTES) {
+    return {
+      codePath: `public/gifts/${safeId}.mp4`,
+      embeddedInCode: false,
+      sha256,
+    };
   }
 
   const targetCodePath = resolveInside(VIDEOS_CODE_DIR, `${safeId}.ts`);
   if (!targetCodePath) {
-    return { codePath: `public/gifts/${safeId}.mp4`, embeddedInCode: false };
+    return {
+      codePath: `public/gifts/${safeId}.mp4`,
+      embeddedInCode: false,
+      sha256,
+    };
   }
 
-  const base64 = fs.readFileSync(mp4Path).toString('base64');
-  const moduleContent = `// Auto-generated permanent embedded video code for gift "${safeId}"
+  const base64 = buf.toString('base64');
+  const moduleContent = `// Auto-generated permanent encoded video module for gift "${safeId}"
 export const VIDEO_MIME = 'video/mp4';
+export const VIDEO_SHA256 = '${sha256}';
 export const VIDEO_BASE64 = '${base64}';
 `;
   atomicWriteFile(targetCodePath, moduleContent);
   return {
     codePath: `src/data/videos/${safeId}.ts`,
     embeddedInCode: true,
+    sha256,
   };
 }
 
@@ -249,6 +277,7 @@ function writeGiftsCatalog(gifts: GiftItem[]): void {
   const loadersBlock = loaderEntries ? `{\n${loaderEntries}\n}` : `{}`;
 
   const tsContent = `export type VideoFormatMode = 'auto' | 'portrait-4-5';
+export type CompressionLevel = 'ultra' | 'balanced';
 
 export interface GiftItem {
   id: string;
@@ -258,6 +287,8 @@ export interface GiftItem {
   videoUrl: string;
   codePath: string;
   embeddedInCode: boolean;
+  sha256?: string;
+  compressionLevel?: CompressionLevel;
   originalSize: number;
   compressedSize: number;
   savingsPercent: number;
@@ -270,6 +301,7 @@ export interface GiftItem {
 
 export interface EmbeddedVideoCodeModule {
   VIDEO_MIME: string;
+  VIDEO_SHA256?: string;
   VIDEO_BASE64: string;
 }
 
@@ -282,13 +314,45 @@ export const VIDEO_CODE_LOADERS: Record<string, () => Promise<EmbeddedVideoCodeM
   atomicWriteFile(GIFTS_TS_PATH, tsContent);
 }
 
-function resolveInside(baseDir: string, fileName: string): string | null {
-  const normalizedBase = path.resolve(baseDir);
-  const resolved = path.resolve(normalizedBase, fileName);
-  if (!resolved.startsWith(normalizedBase + path.sep)) {
-    return null;
+function syncExistingGiftsOnStartup(): void {
+  const existing = readGiftsCatalog();
+  if (existing.length === 0) return;
+
+  let changed = false;
+  const synced: GiftItem[] = existing.map((gift) => {
+    const normalizedBase: GiftItem = {
+      ...gift,
+      codePath: typeof gift.codePath === 'string' ? gift.codePath : '',
+      embeddedInCode: Boolean(gift.embeddedInCode),
+    };
+    if (gift.codePath === undefined || gift.embeddedInCode === undefined) {
+      changed = true;
+    }
+
+    if (!SAFE_GIFT_ID_RE.test(gift.id)) return normalizedBase;
+    const mp4Path = resolveInside(PUBLIC_GIFTS_DIR, `${gift.id}.mp4`);
+    const codeFile = resolveInside(VIDEOS_CODE_DIR, `${gift.id}.ts`);
+    if (
+      mp4Path &&
+      fs.existsSync(mp4Path) &&
+      (!normalizedBase.embeddedInCode || !codeFile || !fs.existsSync(codeFile))
+    ) {
+      const codeResult = writeVideoCodeModule(gift.id, mp4Path);
+      changed = true;
+      return {
+        ...normalizedBase,
+        codePath: codeResult.codePath,
+        embeddedInCode: codeResult.embeddedInCode,
+        sha256: codeResult.sha256,
+        compressionLevel: gift.compressionLevel || 'balanced',
+      };
+    }
+    return normalizedBase;
+  });
+
+  if (changed || !fs.readFileSync(GIFTS_TS_PATH, 'utf8').includes(synced[0].id)) {
+    writeGiftsCatalog(synced);
   }
-  return resolved;
 }
 
 async function probeVideo(filePath: string): Promise<{
@@ -332,12 +396,19 @@ async function probeVideo(filePath: string): Promise<{
 async function compressAndFormatVideo(
   inputPath: string,
   outputPath: string,
-  formatMode: VideoFormatMode
+  formatMode: VideoFormatMode,
+  compressionLevel: CompressionLevel
 ): Promise<void> {
+  const isUltra = compressionLevel === 'ultra';
+
   const videoFilter =
     formatMode === 'portrait-4-5'
-      ? 'scale=640:800:force_original_aspect_ratio=decrease,pad=640:800:(ow-iw)/2:(oh-ih)/2:color=#050507,setsar=1'
-      : "scale=w='min(640,iw)':h='min(1136,ih)':force_original_aspect_ratio=decrease,pad=ceil(iw/2)*2:ceil(ih/2)*2:color=#050507,setsar=1";
+      ? isUltra
+        ? 'scale=360:450:force_original_aspect_ratio=decrease,pad=360:450:(ow-iw)/2:(oh-ih)/2:color=#050507,setsar=1'
+        : 'scale=640:800:force_original_aspect_ratio=decrease,pad=640:800:(ow-iw)/2:(oh-ih)/2:color=#050507,setsar=1'
+      : isUltra
+        ? "scale=w='min(360,iw)':h='min(640,ih)':force_original_aspect_ratio=decrease,pad=ceil(iw/2)*2:ceil(ih/2)*2:color=#050507,setsar=1"
+        : "scale=w='min(640,iw)':h='min(1136,ih)':force_original_aspect_ratio=decrease,pad=ceil(iw/2)*2:ceil(ih/2)*2:color=#050507,setsar=1";
 
   const args = [
     '-y',
@@ -350,17 +421,19 @@ async function compressAndFormatVideo(
     '-vf',
     videoFilter,
     '-r',
-    '24',
+    isUltra ? '18' : '24',
     '-c:v',
     'libx264',
     '-preset',
-    'veryfast',
+    isUltra ? 'fast' : 'veryfast',
     '-crf',
-    '30',
+    isUltra ? '35' : '30',
     '-maxrate',
-    '900k',
+    isUltra ? '260k' : '850k',
     '-bufsize',
-    '1800k',
+    isUltra ? '520k' : '1700k',
+    '-profile:v',
+    'main',
     '-pix_fmt',
     'yuv420p',
     '-movflags',
@@ -368,9 +441,9 @@ async function compressAndFormatVideo(
     '-c:a',
     'aac',
     '-b:a',
-    '64k',
+    isUltra ? '48k' : '64k',
     '-ac',
-    '2',
+    isUltra ? '1' : '2',
     outputPath,
   ];
 
@@ -437,7 +510,7 @@ footer{text-align:center;color:#89837a;border-top:1px solid #302a25;padding:23px
 <body>
 <header><div class="wrap top"><div><div class="brand">FAVO GIFTS</div><div class="sub">DIGITAL GIFT COLLECTION</div></div></div></header>
 <main class="wrap">
-<section class="hero"><div class="eyebrow">PREMIUM DIGITAL GIFTS</div><h1>اكتشف عالم الهدايا</h1><p>شاهد مجموعة الهدايا المتحركة مباشرة. جميع الفيديوهات مدمجة بشكل دائم داخل كود الصفحة.</p></section>
+<section class="hero"><div class="eyebrow">PREMIUM DIGITAL GIFTS</div><h1>اكتشف عالم الهدايا</h1><p>شاهد مجموعة الهدايا المتحركة مباشرة. جميع الفيديوهات مضغوطة ومدمجة بشكل دائم داخل كود الصفحة.</p></section>
 <div class="head"><div><b style="font-size:21px">معرض الهدايا</b><div class="muted">فيديوهات MP4 مدمجة بالكود · مشاهدة مباشرة</div></div><span class="muted" id="count">0 هدية</span></div>
 <input id="search" placeholder="ابحث عن هدية..." aria-label="بحث" style="margin-bottom:15px" />
 <section id="gallery" class="grid"></section>
@@ -493,16 +566,20 @@ const upload = multer({
   limits: {
     fileSize: MAX_VIDEO_BYTES,
     files: 1,
-    fields: 10,
+    fields: 12,
   },
   fileFilter: (_req, file, cb) => {
     const lowerName = file.originalname.toLowerCase();
     const validExt =
-      lowerName.endsWith('.mp4') || lowerName.endsWith('.mov') || lowerName.endsWith('.webm');
+      lowerName.endsWith('.mp4') ||
+      lowerName.endsWith('.mov') ||
+      lowerName.endsWith('.webm') ||
+      lowerName.endsWith('.m4v');
     const validMime =
       file.mimetype === 'video/mp4' ||
       file.mimetype === 'video/quicktime' ||
       file.mimetype === 'video/webm' ||
+      file.mimetype === 'video/x-m4v' ||
       file.mimetype === 'application/octet-stream';
     if (validExt || validMime) {
       cb(null, true);
@@ -523,13 +600,14 @@ function withWriteLock<T>(task: () => Promise<T>): Promise<T> {
 }
 
 async function startServer(): Promise<void> {
+  syncExistingGiftsOnStartup();
+
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
 
   app.use(express.json({ limit: '1mb' }));
 
-  // Serve compressed videos directly from codebase public/gifts folder with Range streaming support
   app.use(
     '/gifts',
     express.static(PUBLIC_GIFTS_DIR, {
@@ -616,10 +694,13 @@ async function startServer(): Promise<void> {
     if (gift.embeddedInCode && codeFile && fs.existsSync(codeFile)) {
       const content = fs.readFileSync(codeFile, 'utf8');
       const snippet =
-        content.length > 520 ? `${content.slice(0, 520)}...'; // (${content.length.toLocaleString()} chars)` : content;
+        content.length > 520
+          ? `${content.slice(0, 520)}...'; // (${content.length.toLocaleString()} chars)`
+          : content;
       res.json({
         codePath: gift.codePath,
         embeddedInCode: true,
+        sha256: gift.sha256 || '',
         totalChars: content.length,
         snippet,
       });
@@ -629,6 +710,7 @@ async function startServer(): Promise<void> {
     res.json({
       codePath: gift.codePath || `public/gifts/${id}.mp4`,
       embeddedInCode: false,
+      sha256: gift.sha256 || '',
       totalChars: 0,
       snippet: `// Stored in codebase at ${gift.videoUrl}\n${JSON.stringify(gift, null, 2)}`,
     });
@@ -640,6 +722,85 @@ async function startServer(): Promise<void> {
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="favo-gifts-store-embedded.html"');
     res.send(html);
+  });
+
+  app.post('/api/gifts/recompress', requireAdmin, async (_req, res) => {
+    try {
+      const result = await withWriteLock(async () => {
+        const current = readGiftsCatalog();
+        const updated: GiftItem[] = [];
+        let optimizedCount = 0;
+
+        for (const gift of current) {
+          if (!SAFE_GIFT_ID_RE.test(gift.id)) {
+            updated.push(gift);
+            continue;
+          }
+
+          const publicPath = resolveInside(PUBLIC_GIFTS_DIR, `${gift.id}.mp4`);
+          if (!publicPath || !fs.existsSync(publicPath)) {
+            updated.push(gift);
+            continue;
+          }
+
+          const tmpOut = path.resolve(TMP_UPLOAD_DIR, `recomp_${gift.id}.mp4`);
+          try {
+            await compressAndFormatVideo(publicPath, tmpOut, gift.formatMode || 'portrait-4-5', 'ultra');
+            const outStats = fs.statSync(tmpOut);
+            const beforeSize = fs.statSync(publicPath).size;
+            const originalBaseline = Math.max(gift.originalSize || beforeSize, beforeSize);
+
+            if (outStats.size < beforeSize) {
+              fs.renameSync(tmpOut, publicPath);
+              if (fs.existsSync(DIST_DIR)) {
+                fs.mkdirSync(DIST_GIFTS_DIR, { recursive: true });
+                const distPath = resolveInside(DIST_GIFTS_DIR, `${gift.id}.mp4`);
+                if (distPath) fs.copyFileSync(publicPath, distPath);
+              }
+              const meta = await probeVideo(publicPath);
+              const codeResult = writeVideoCodeModule(gift.id, publicPath);
+              const savingsPercent =
+                originalBaseline > 0
+                  ? Math.max(0, Math.round(((originalBaseline - outStats.size) / originalBaseline) * 100))
+                  : 0;
+              optimizedCount += 1;
+              updated.push({
+                ...gift,
+                codePath: codeResult.codePath,
+                embeddedInCode: codeResult.embeddedInCode,
+                sha256: codeResult.sha256,
+                compressionLevel: 'ultra',
+                originalSize: originalBaseline,
+                compressedSize: outStats.size,
+                savingsPercent,
+                width: meta.width,
+                height: meta.height,
+                durationSec: meta.durationSec,
+              });
+            } else {
+              const codeResult = writeVideoCodeModule(gift.id, publicPath);
+              updated.push({
+                ...gift,
+                codePath: codeResult.codePath,
+                embeddedInCode: codeResult.embeddedInCode,
+                sha256: codeResult.sha256,
+                compressionLevel: 'ultra',
+              });
+            }
+          } finally {
+            fs.rmSync(tmpOut, { force: true });
+          }
+        }
+
+        writeGiftsCatalog(updated);
+        return { gifts: updated, optimizedCount };
+      });
+
+      res.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'تعذر إعادة ضغط الفيديوهات.';
+      res.status(500).json({ error: message });
+    }
   });
 
   app.post('/api/gifts', requireAdmin, (req, res) => {
@@ -676,7 +837,14 @@ async function startServer(): Promise<void> {
         const rawPrice = typeof req.body?.price === 'string' ? req.body.price.trim() : '';
         const rawFormatMode =
           typeof req.body?.formatMode === 'string' ? req.body.formatMode.trim() : 'portrait-4-5';
+        const rawCompression =
+          typeof req.body?.compressionLevel === 'string'
+            ? req.body.compressionLevel.trim()
+            : 'ultra';
+
         const formatMode: VideoFormatMode = rawFormatMode === 'auto' ? 'auto' : 'portrait-4-5';
+        const compressionLevel: CompressionLevel =
+          rawCompression === 'balanced' ? 'balanced' : 'ultra';
 
         if (!rawName || rawName.length > 100) {
           res.status(400).json({ error: 'اكتب اسم الهدية (بحد أقصى 100 حرف).' });
@@ -702,7 +870,12 @@ async function startServer(): Promise<void> {
         const tmpOutputPath = path.resolve(TMP_UPLOAD_DIR, `out_${targetFileName}`);
 
         try {
-          await compressAndFormatVideo(uploadedFile.path, tmpOutputPath, formatMode);
+          await compressAndFormatVideo(
+            uploadedFile.path,
+            tmpOutputPath,
+            formatMode,
+            compressionLevel
+          );
           const outputMeta = await probeVideo(tmpOutputPath);
           const compressedStats = fs.statSync(tmpOutputPath);
           const compressedSize = compressedStats.size;
@@ -717,7 +890,6 @@ async function startServer(): Promise<void> {
             }
           }
 
-          // Encode compressed video permanently as a TypeScript code module inside src/data/videos/
           const codeResult = writeVideoCodeModule(safeId, targetPublicPath);
 
           const savingsPercent =
@@ -733,6 +905,8 @@ async function startServer(): Promise<void> {
             videoUrl: `/gifts/${targetFileName}`,
             codePath: codeResult.codePath,
             embeddedInCode: codeResult.embeddedInCode,
+            sha256: codeResult.sha256,
+            compressionLevel,
             originalSize,
             compressedSize,
             savingsPercent,

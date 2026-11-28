@@ -1,4 +1,4 @@
-import type { GiftItem, VideoFormatMode } from '../data/gifts';
+import type { CompressionLevel, GiftItem, VideoFormatMode } from '../data/gifts';
 
 export interface AdminStatus {
   configured: boolean;
@@ -10,6 +10,7 @@ export interface AdminStatus {
 export interface GiftCodePreview {
   codePath: string;
   embeddedInCode: boolean;
+  sha256: string;
   totalChars: number;
   snippet: string;
 }
@@ -73,8 +74,30 @@ export async function fetchGiftCodePreview(id: string, token: string): Promise<G
   return {
     codePath: data.codePath || '',
     embeddedInCode: Boolean(data.embeddedInCode),
+    sha256: data.sha256 || '',
     totalChars: Number(data.totalChars) || 0,
     snippet: data.snippet,
+  };
+}
+
+export async function recompressAllGifts(
+  token: string
+): Promise<{ gifts: GiftItem[]; optimizedCount: number }> {
+  const res = await fetch('/api/gifts/recompress', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    gifts?: GiftItem[];
+    optimizedCount?: number;
+    error?: string;
+  };
+  if (!res.ok || !Array.isArray(data.gifts)) {
+    throw new Error(data.error || 'تعذر إعادة ضغط الفيديوهات.');
+  }
+  return {
+    gifts: data.gifts,
+    optimizedCount: Number(data.optimizedCount) || 0,
   };
 }
 
@@ -101,6 +124,7 @@ export interface UploadGiftInput {
   price: string;
   category: string;
   formatMode: VideoFormatMode;
+  compressionLevel: CompressionLevel;
   file: File;
 }
 
@@ -120,6 +144,7 @@ export function uploadAndEmbedGift(
     formData.append('price', input.price);
     formData.append('category', input.category);
     formData.append('formatMode', input.formatMode);
+    formData.append('compressionLevel', input.compressionLevel);
     formData.append('video', input.file);
 
     const xhr = new XMLHttpRequest();

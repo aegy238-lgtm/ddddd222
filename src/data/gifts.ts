@@ -1,4 +1,5 @@
 export type VideoFormatMode = 'auto' | 'portrait-4-5';
+export type CompressionLevel = 'ultra' | 'balanced';
 
 export interface GiftItem {
   id: string;
@@ -8,6 +9,8 @@ export interface GiftItem {
   videoUrl: string;
   codePath: string;
   embeddedInCode: boolean;
+  sha256?: string;
+  compressionLevel?: CompressionLevel;
   originalSize: number;
   compressedSize: number;
   savingsPercent: number;
@@ -20,6 +23,7 @@ export interface GiftItem {
 
 export interface EmbeddedVideoCodeModule {
   VIDEO_MIME: string;
+  VIDEO_SHA256?: string;
   VIDEO_BASE64: string;
 }
 
