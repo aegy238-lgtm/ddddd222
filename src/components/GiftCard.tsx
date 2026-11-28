@@ -1,8 +1,11 @@
 import { memo, useEffect, useState } from 'react';
+import { Maximize2 } from 'lucide-react';
 import { VIDEO_CODE_LOADERS, type GiftItem } from '../data/gifts';
+import { normalizeSection, STORE_SECTION_MAP } from '../data/sections';
 
 interface GiftCardProps {
   gift: GiftItem;
+  onExpand?: (gift: GiftItem) => void;
 }
 
 function base64ToBlobUrl(base64: string, mime: string): string {
@@ -15,7 +18,7 @@ function base64ToBlobUrl(base64: string, mime: string): string {
   return URL.createObjectURL(blob);
 }
 
-export const GiftCard = memo(function GiftCard({ gift }: GiftCardProps) {
+export const GiftCard = memo(function GiftCard({ gift, onExpand }: GiftCardProps) {
   const [videoSrc, setVideoSrc] = useState<string>(gift.videoUrl);
   const [triedCodeFallback, setTriedCodeFallback] = useState(false);
 
@@ -44,17 +47,18 @@ export const GiftCard = memo(function GiftCard({ gift }: GiftCardProps) {
         setVideoSrc(blobUrl);
       }
     } catch {
-      // Leave current source as-is if fallback code module cannot load
+      // Leave current source if code fallback fails
     }
   };
 
+  const sectionMeta = STORE_SECTION_MAP[normalizeSection(gift.section)];
   const hasPrice = gift.price !== null && gift.price !== undefined && gift.price !== '';
   const formattedPrice = hasPrice ? `$${Number(gift.price).toFixed(2)}` : null;
 
   return (
-    <article className="gift-card-surface rounded-2xl overflow-hidden flex flex-col transition-transform duration-200 hover:-translate-y-0.5">
-      {videoSrc ? (
-        <div className="aspect-[3/4] sm:aspect-[4/5] bg-[#050507] w-full overflow-hidden">
+    <article className="catalog-card group rounded-2xl overflow-hidden flex flex-col hover:-translate-y-0.5">
+      <div className="relative aspect-[3/4] sm:aspect-[4/5] bg-[#050507] w-full overflow-hidden">
+        {videoSrc ? (
           <video
             controls
             playsInline
@@ -63,21 +67,53 @@ export const GiftCard = memo(function GiftCard({ gift }: GiftCardProps) {
             onError={handleVideoError}
             className="w-full h-full object-contain"
           />
-        </div>
-      ) : null}
+        ) : null}
 
-      <div className="p-3.5 flex flex-col gap-1 flex-1">
-        <h3 className="font-bold text-[15px] text-[#f7f2e8] leading-snug truncate" title={gift.name}>
+        {onExpand ? (
+          <button
+            type="button"
+            onClick={() => onExpand(gift)}
+            aria-label={`معاينة مكبرة لـ ${gift.name}`}
+            title="معاينة مكبرة"
+            className="absolute top-2.5 left-2.5 w-9 h-9 rounded-lg bg-black/70 hover:bg-black/90 border border-white/15 text-[#f3d99a] flex items-center justify-center opacity-85 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 transition-opacity cursor-pointer"
+          >
+            <Maximize2 className="w-4 h-4" />
+          </button>
+        ) : null}
+      </div>
+
+      <div className="p-4 flex flex-col gap-1.5 flex-1">
+        <div className="text-[12px] text-[#a49d94] flex items-center gap-1.5 truncate">
+          <span className="text-[#d8b56b] font-semibold">{sectionMeta.shortLabel}</span>
+          {gift.category ? (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="truncate">{gift.category}</span>
+            </>
+          ) : null}
+        </div>
+
+        <h3
+          className="font-bold text-[15px] sm:text-[16px] text-[#f7f2e8] leading-snug truncate"
+          title={gift.name}
+        >
           {gift.name}
         </h3>
-        <div className="text-[13px] text-[#aaa39a] truncate">
-          {gift.category || 'هدايا'}
+
+        <div className="mt-auto pt-2 flex items-center justify-between gap-2 text-[14px]">
+          {formattedPrice ? (
+            <span className="text-[#f3d99a] font-extrabold tabular-nums" dir="ltr">
+              {formattedPrice}
+            </span>
+          ) : (
+            <span className="text-xs text-[#8e887f]">عرض مباشر</span>
+          )}
+          {gift.durationSec > 0 ? (
+            <span className="text-[12px] text-[#8e887f] tabular-nums" dir="ltr">
+              {gift.durationSec.toFixed(1)}s
+            </span>
+          ) : null}
         </div>
-        {formattedPrice ? (
-          <div className="text-[#f3d99a] font-extrabold text-[15px] mt-1.5 tabular-nums" dir="ltr">
-            <span className="inline-block w-full text-right">{formattedPrice}</span>
-          </div>
-        ) : null}
       </div>
     </article>
   );

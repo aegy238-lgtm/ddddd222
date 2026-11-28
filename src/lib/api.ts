@@ -1,4 +1,4 @@
-import type { CompressionLevel, GiftItem, VideoFormatMode } from '../data/gifts';
+import type { CompressionLevel, GiftItem, StoreSection, VideoFormatMode } from '../data/gifts';
 
 export interface AdminStatus {
   configured: boolean;
@@ -19,7 +19,7 @@ export async function fetchGifts(): Promise<GiftItem[]> {
   const res = await fetch('/api/gifts', { cache: 'no-store' });
   const data = (await res.json().catch(() => ({}))) as { gifts?: GiftItem[]; error?: string };
   if (!res.ok) {
-    throw new Error(data.error || 'تعذر تحميل معرض الهدايا.');
+    throw new Error(data.error || 'تعذر تحميل المعرض.');
   }
   return Array.isArray(data.gifts) ? data.gifts : [];
 }
@@ -123,6 +123,7 @@ export interface UploadGiftInput {
   name: string;
   price: string;
   category: string;
+  section: StoreSection;
   formatMode: VideoFormatMode;
   compressionLevel: CompressionLevel;
   file: File;
@@ -143,6 +144,7 @@ export function uploadAndEmbedGift(
     formData.append('name', input.name);
     formData.append('price', input.price);
     formData.append('category', input.category);
+    formData.append('section', input.section);
     formData.append('formatMode', input.formatMode);
     formData.append('compressionLevel', input.compressionLevel);
     formData.append('video', input.file);
@@ -166,7 +168,7 @@ export function uploadAndEmbedGift(
       try {
         data = JSON.parse(xhr.responseText);
       } catch {
-        // Ignore parse failure and fallback to status message
+        // Ignore parse failure
       }
       if (xhr.status >= 200 && xhr.status < 300 && data.gift && Array.isArray(data.gifts)) {
         resolve({ gift: data.gift, gifts: data.gifts });
@@ -192,14 +194,14 @@ export async function removeGift(id: string, token: string): Promise<GiftItem[]>
   });
   const data = (await res.json().catch(() => ({}))) as { gifts?: GiftItem[]; error?: string };
   if (!res.ok || !Array.isArray(data.gifts)) {
-    throw new Error(data.error || 'تعذر حذف الهدية.');
+    throw new Error(data.error || 'تعذر حذف العنصر.');
   }
   return data.gifts;
 }
 
 export async function updateGiftMetadata(
   id: string,
-  payload: { name: string; price: string; category: string },
+  payload: { name: string; price: string; category: string; section: StoreSection },
   token: string
 ): Promise<GiftItem[]> {
   const res = await fetch(`/api/gifts/${encodeURIComponent(id)}`, {
@@ -212,7 +214,7 @@ export async function updateGiftMetadata(
   });
   const data = (await res.json().catch(() => ({}))) as { gifts?: GiftItem[]; error?: string };
   if (!res.ok || !Array.isArray(data.gifts)) {
-    throw new Error(data.error || 'تعذر تحديث بيانات الهدية.');
+    throw new Error(data.error || 'تعذر تحديث البيانات.');
   }
   return data.gifts;
 }

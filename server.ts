@@ -37,12 +37,14 @@ const SAFE_GIFT_ID_RE = /^g[a-zA-Z0-9_-]{4,40}$/;
 
 type VideoFormatMode = 'auto' | 'portrait-4-5';
 type CompressionLevel = 'ultra' | 'balanced';
+type StoreSection = 'gifts' | 'frames' | 'vip' | 'ribbons';
 
 interface GiftItem {
   id: string;
   name: string;
   price: string;
   category: string;
+  section: StoreSection;
   videoUrl: string;
   codePath: string;
   embeddedInCode: boolean;
@@ -78,6 +80,13 @@ fs.mkdirSync(path.dirname(GIFTS_JSON_PATH), { recursive: true });
 
 if (!fs.existsSync(GIFTS_JSON_PATH)) {
   fs.writeFileSync(GIFTS_JSON_PATH, '[]\n', 'utf8');
+}
+
+function normalizeSection(value: unknown): StoreSection {
+  if (value === 'frames' || value === 'vip' || value === 'ribbons' || value === 'gifts') {
+    return value;
+  }
+  return 'gifts';
 }
 
 function getEnvPasscode(): string {
@@ -202,7 +211,12 @@ function readGiftsCatalog(): GiftItem[] {
     const raw = fs.readFileSync(GIFTS_JSON_PATH, 'utf8');
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed as GiftItem[];
+    return (parsed as Array<Partial<GiftItem>>).map((item) => ({
+      ...(item as GiftItem),
+      section: normalizeSection(item.section),
+      codePath: typeof item.codePath === 'string' ? item.codePath : '',
+      embeddedInCode: Boolean(item.embeddedInCode),
+    }));
   } catch {
     return [];
   }
@@ -226,7 +240,13 @@ function resolveInside(baseDir: string, fileName: string): string | null {
 function writeVideoCodeModule(
   safeId: string,
   mp4Path: string,
-  meta?: { name: string; price: string; category: string; createdAt: number }
+  meta?: {
+    name: string;
+    price: string;
+    category: string;
+    section: StoreSection;
+    createdAt: number;
+  }
 ): {
   codePath: string;
   embeddedInCode: boolean;
@@ -258,6 +278,7 @@ function writeVideoCodeModule(
         name: meta.name,
         price: meta.price,
         category: meta.category,
+        section: normalizeSection(meta.section),
         createdAt: meta.createdAt,
       })};\n`
     : '';
@@ -279,22 +300,25 @@ function extractMetaFromCodeFile(codeFilePath: string): {
   name?: string;
   price?: string;
   category?: string;
+  section?: StoreSection;
   createdAt?: number;
 } {
   try {
-    const head = fs.readFileSync(codeFilePath, 'utf8').slice(0, 1200);
+    const head = fs.readFileSync(codeFilePath, 'utf8').slice(0, 1400);
     const match = head.match(/export const GIFT_META = (\{[^\n]+\});/);
     if (!match) return {};
     const parsed = JSON.parse(match[1]) as {
       name?: unknown;
       price?: unknown;
       category?: unknown;
+      section?: unknown;
       createdAt?: unknown;
     };
     return {
       name: typeof parsed.name === 'string' ? parsed.name : undefined,
       price: typeof parsed.price === 'string' ? parsed.price : undefined,
       category: typeof parsed.category === 'string' ? parsed.category : undefined,
+      section: normalizeSection(parsed.section),
       createdAt: typeof parsed.createdAt === 'number' ? parsed.createdAt : undefined,
     };
   } catch {
@@ -303,10 +327,15 @@ function extractMetaFromCodeFile(codeFilePath: string): {
 }
 
 function writeGiftsCatalog(gifts: GiftItem[]): void {
-  const jsonContent = `${JSON.stringify(gifts, null, 2)}\n`;
+  const normalizedGifts = gifts.map((g) => ({
+    ...g,
+    section: normalizeSection(g.section),
+  }));
+
+  const jsonContent = `${JSON.stringify(normalizedGifts, null, 2)}\n`;
   atomicWriteFile(GIFTS_JSON_PATH, jsonContent);
 
-  const loaderEntries = gifts
+  const loaderEntries = normalizedGifts
     .filter((g) => g.embeddedInCode && SAFE_GIFT_ID_RE.test(g.id))
     .map((g) => `  ${JSON.stringify(g.id)}: () => import('./videos/${g.id}'),`)
     .join('\n');
@@ -315,12 +344,14 @@ function writeGiftsCatalog(gifts: GiftItem[]): void {
 
   const tsContent = `export type VideoFormatMode = 'auto' | 'portrait-4-5';
 export type CompressionLevel = 'ultra' | 'balanced';
+export type StoreSection = 'gifts' | 'frames' | 'vip' | 'ribbons';
 
 export interface GiftItem {
   id: string;
   name: string;
   price: string;
   category: string;
+  section?: StoreSection;
   videoUrl: string;
   codePath: string;
   embeddedInCode: boolean;
@@ -343,7 +374,7 @@ export interface EmbeddedVideoCodeModule {
 }
 
 // Auto-maintained inside the codebase when gifts are published or removed via Admin Panel.
-export const EMBEDDED_GIFTS: GiftItem[] = ${JSON.stringify(gifts, null, 2)};
+export const EMBEDDED_GIFTS: GiftItem[] = ${JSON.stringify(normalizedGifts, null, 2)};
 
 // Direct static code loaders for each compressed video module (bundled permanently on build).
 export const VIDEO_CODE_LOADERS: Record<string, () => Promise<EmbeddedVideoCodeModule>> = ${loadersBlock};
@@ -352,13 +383,20 @@ export const VIDEO_CODE_LOADERS: Record<string, () => Promise<EmbeddedVideoCodeM
 }
 
 async function syncExistingGiftsOnStartup(): Promise<void> {
-  const existing = readGiftsCatalog();
+  const rawExisting = (() => {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(GIFTS_JSON_PATH, 'utf8'));
+      return Array.isArray(parsed) ? (parsed as Array<Partial<GiftItem>>) : [];
+    } catch {
+      return [];
+    }
+  })();
+
   const byId = new Map<string, GiftItem>();
   let changed = false;
 
-  // Keep only catalog entries that actually have a backing mp4 or code module
-  for (const gift of existing) {
-    if (!SAFE_GIFT_ID_RE.test(gift.id)) continue;
+  for (const gift of rawExisting) {
+    if (typeof gift.id !== 'string' || !SAFE_GIFT_ID_RE.test(gift.id)) continue;
     const mp4Path = resolveInside(PUBLIC_GIFTS_DIR, `${gift.id}.mp4`);
     const codeFile = resolveInside(VIDEOS_CODE_DIR, `${gift.id}.ts`);
     const hasMp4 = Boolean(mp4Path && fs.existsSync(mp4Path));
@@ -369,8 +407,12 @@ async function syncExistingGiftsOnStartup(): Promise<void> {
       continue;
     }
 
+    const section = normalizeSection(gift.section);
+    if (gift.section !== section) changed = true;
+
     const normalized: GiftItem = {
-      ...gift,
+      ...(gift as GiftItem),
+      section,
       codePath: typeof gift.codePath === 'string' ? gift.codePath : '',
       embeddedInCode: Boolean(gift.embeddedInCode),
     };
@@ -380,6 +422,7 @@ async function syncExistingGiftsOnStartup(): Promise<void> {
         name: normalized.name,
         price: normalized.price,
         category: normalized.category,
+        section: normalized.section,
         createdAt: normalized.createdAt || Date.now(),
       });
       normalized.codePath = codeResult.codePath;
@@ -391,7 +434,6 @@ async function syncExistingGiftsOnStartup(): Promise<void> {
     byId.set(gift.id, normalized);
   }
 
-  // Self-heal: recover any .mp4 files in public/gifts/ missing from gifts.json
   const diskMp4Files = fs
     .readdirSync(PUBLIC_GIFTS_DIR)
     .filter((f) => f.endsWith('.mp4'))
@@ -418,19 +460,21 @@ async function syncExistingGiftsOnStartup(): Promise<void> {
       height = probed.height;
       durationSec = probed.durationSec;
     } catch {
-      // Keep safe defaults if probe fails
+      // Keep safe defaults
     }
 
     recoveredIndex += 1;
-    const recoveredName = savedMeta.name || `هدية مميزة ${recoveredIndex}`;
+    const recoveredName = savedMeta.name || `هدية FAVO ${recoveredIndex}`;
     const recoveredPrice = savedMeta.price ?? '';
-    const recoveredCategory = savedMeta.category || 'هدايا';
+    const recoveredCategory = savedMeta.category || 'هدايا مميزة';
+    const recoveredSection = normalizeSection(savedMeta.section);
     const recoveredCreatedAt = savedMeta.createdAt || Math.round(stats.mtimeMs);
 
     const codeResult = writeVideoCodeModule(id, mp4Path, {
       name: recoveredName,
       price: recoveredPrice,
       category: recoveredCategory,
+      section: recoveredSection,
       createdAt: recoveredCreatedAt,
     });
 
@@ -439,6 +483,7 @@ async function syncExistingGiftsOnStartup(): Promise<void> {
       name: recoveredName,
       price: recoveredPrice,
       category: recoveredCategory,
+      section: recoveredSection,
       videoUrl: `/gifts/${fileName}`,
       codePath: codeResult.codePath,
       embeddedInCode: codeResult.embeddedInCode,
@@ -461,7 +506,7 @@ async function syncExistingGiftsOnStartup(): Promise<void> {
   const currentTs = fs.existsSync(GIFTS_TS_PATH) ? fs.readFileSync(GIFTS_TS_PATH, 'utf8') : '';
   const tsMissingAny = finalList.some((g) => !currentTs.includes(g.id));
 
-  if (changed || tsMissingAny || (finalList.length === 0 && existing.length > 0)) {
+  if (changed || tsMissingAny || (finalList.length === 0 && rawExisting.length > 0)) {
     writeGiftsCatalog(finalList);
   }
 }
@@ -577,6 +622,7 @@ function buildStandaloneEmbeddedHtml(gifts: GiftItem[]): string {
       name: g.name,
       price: g.price,
       category: g.category,
+      section: normalizeSection(g.section),
       dataUri,
     };
   });
@@ -588,56 +634,71 @@ function buildStandaloneEmbeddedHtml(gifts: GiftItem[]): string {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<meta name="theme-color" content="#0b0b0e" />
+<meta name="theme-color" content="#09090c" />
 <title>FAVO GIFTS STORE</title>
 <style>
-:root{--bg:#0b0b0e;--panel:#17161b;--gold:#d8b56b;--gold2:#f3d99a;--line:#39333a;--muted:#aaa39a}
+:root{--bg:#09090c;--panel:#15141a;--gold:#d8b56b;--gold2:#f3d99a;--line:#2d2a33;--muted:#a49d94}
 *{box-sizing:border-box}
-body{margin:0;background:radial-gradient(ellipse at 50% -20%,#302619,#111116 48%,#09090c);color:#f7f2e8;font-family:system-ui,sans-serif;min-height:100vh}
-header{position:sticky;top:0;background:#0c0c0eee;border-bottom:1px solid #514027;z-index:3}
-.wrap{width:min(1150px,calc(100% - 28px));margin:auto}
-.top{display:flex;justify-content:space-between;align-items:center;padding:15px 0;gap:10px}
-.brand{font-weight:950;color:var(--gold2);font-size:22px;letter-spacing:1px}
-.sub{font-size:10px;letter-spacing:3px;color:#aaa}
-input{width:100%;background:#101015;color:white;border:1px solid #4b444c;border-radius:10px;padding:12px;font:inherit}
-.hero{margin:24px 0;padding:30px;border:1px solid #735a32;border-radius:22px;background:linear-gradient(115deg,#342919,#17151a 70%)}
-.eyebrow{font-size:12px;color:var(--gold);letter-spacing:3px}
-.hero h1{font-size:clamp(27px,5vw,44px);margin:10px 0}
-.hero p{color:#d1c8ba;line-height:1.8;margin:0}
-.head{display:flex;justify-content:space-between;align-items:center;margin:25px 0 13px}
+body{margin:0;background:radial-gradient(ellipse at 50% -20%,#2c2317,#0f0f14 48%,#09090c);color:#f7f2e8;font-family:system-ui,sans-serif;min-height:100vh}
+header{position:sticky;top:0;background:#09090cee;backdrop-filter:blur(10px);border-bottom:1px solid #3c3120;z-index:3}
+.wrap{width:min(1180px,calc(100% - 28px));margin:auto}
+.top{display:flex;justify-content:space-between;align-items:center;padding:15px 0;gap:14px}
+.brand{font-weight:900;color:var(--gold2);font-size:21px;letter-spacing:1.5px}
+.tabs{display:flex;gap:8px;flex-wrap:wrap;margin:16px 0}
+.tab{background:#16151c;color:#c9c1b6;border:1px solid var(--line);padding:9px 15px;border-radius:10px;font:inherit;font-size:13px;font-weight:700;cursor:pointer}
+.tab.active{background:#2b2316;border-color:#947541;color:var(--gold2)}
+input{width:100%;background:#101015;color:white;border:1px solid #3b3640;border-radius:10px;padding:12px;font:inherit}
+.hero{margin:24px 0;padding:30px;border:1px solid #594628;border-radius:20px;background:linear-gradient(115deg,#2a2115,#141319 70%)}
+.hero h1{font-size:clamp(26px,4.5vw,42px);margin:0 0 10px}
+.hero p{color:#cdc4b6;line-height:1.8;margin:0}
+.head{display:flex;justify-content:space-between;align-items:center;margin:20px 0 12px}
 .muted{color:var(--muted);font-size:13px}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(205px,1fr));gap:15px;margin-bottom:35px}
-.card{border:1px solid var(--line);border-radius:16px;overflow:hidden;background:linear-gradient(145deg,#211f24,#121217)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(215px,1fr));gap:16px;margin-bottom:35px}
+.card{border:1px solid var(--line);border-radius:16px;overflow:hidden;background:#15141a}
 .media{aspect-ratio:4/5;background:#050507}
 .media video{width:100%;height:100%;object-fit:contain}
-.info{padding:12px}
+.info{padding:13px}
 .price{color:var(--gold2);font-weight:800;margin-top:7px}
-.empty{border:1px solid #66502d;padding:15px;border-radius:12px;color:#e6d4ac}
+.empty{border:1px solid #594628;padding:16px;border-radius:12px;color:#e6d4ac}
 .hidden{display:none!important}
-footer{text-align:center;color:#89837a;border-top:1px solid #302a25;padding:23px;font-size:12px}
-@media(max-width:520px){.grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.media{aspect-ratio:3/4}.hero{padding:23px}.brand{font-size:18px}}
+footer{text-align:center;color:#89837a;border-top:1px solid #26221e;padding:24px;font-size:12px}
+@media(max-width:520px){.grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.media{aspect-ratio:3/4}.hero{padding:22px}.brand{font-size:18px}}
 </style>
 </head>
 <body>
-<header><div class="wrap top"><div><div class="brand">FAVO GIFTS</div><div class="sub">DIGITAL GIFT COLLECTION</div></div></div></header>
+<header><div class="wrap top"><div class="brand">FAVO GIFTS</div></div></header>
 <main class="wrap">
-<section class="hero"><div class="eyebrow">PREMIUM DIGITAL GIFTS</div><h1>اكتشف عالم الهدايا</h1><p>شاهد مجموعة الهدايا المتحركة مباشرة. جميع الفيديوهات مضغوطة ومدمجة بشكل دائم داخل كود الصفحة.</p></section>
-<div class="head"><div><b style="font-size:21px">معرض الهدايا</b><div class="muted">فيديوهات MP4 مدمجة بالكود · مشاهدة مباشرة</div></div><span class="muted" id="count">0 هدية</span></div>
-<input id="search" placeholder="ابحث عن هدية..." aria-label="بحث" style="margin-bottom:15px" />
+<section class="hero"><h1>مجموعة FAVO الرقمية</h1><p>استعرض أقسام الهدايا، الإطارات، VIP، والشرائط مباشرة. جميع الفيديوهات مضغوطة ومدمجة بشكل دائم داخل كود الصفحة.</p></section>
+<div class="tabs" id="tabs"></div>
+<div class="head"><b style="font-size:20px" id="secTitle">جميع الأقسام</b><span class="muted" id="count">0 عنصر</span></div>
+<input id="search" placeholder="ابحث عن هدية أو إطار أو VIP أو شريط..." aria-label="بحث" style="margin-bottom:16px" />
 <section id="gallery" class="grid"></section>
-<div id="empty" class="empty hidden">لا توجد هدايا منشورة حتى الآن.</div>
+<div id="empty" class="empty hidden">لا توجد عناصر في هذا القسم حتى الآن.</div>
 </main>
 <footer>FAVO GIFTS STORE · PREMIUM COLLECTION</footer>
 <script>
 const EMBEDDED_GIFTS = ${safeJson};
+const LABELS = { all: 'الكل', gifts: 'الهدايا', frames: 'الإطارات', vip: 'VIP', ribbons: 'الشرائط' };
+let activeSection = 'all';
 const $ = id => document.getElementById(id);
 function el(tag, text, cls){const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n;}
+function renderTabs(){
+  $('tabs').replaceChildren(...Object.keys(LABELS).map(key => {
+    const b = el('button', LABELS[key], 'tab' + (activeSection === key ? ' active' : ''));
+    b.onclick = () => { activeSection = key; renderTabs(); render(); };
+    return b;
+  }));
+}
 function render(){
   const q = $('search').value.trim().toLowerCase();
-  const shown = EMBEDDED_GIFTS.filter(g => [g.name, g.category].some(s => (s || '').toLowerCase().includes(q)));
-  $('count').textContent = EMBEDDED_GIFTS.length + ' هدية';
+  const shown = EMBEDDED_GIFTS.filter(g => {
+    if (activeSection !== 'all' && (g.section || 'gifts') !== activeSection) return false;
+    if (!q) return true;
+    return [g.name, g.category, LABELS[g.section || 'gifts']].some(s => (s || '').toLowerCase().includes(q));
+  });
+  $('secTitle').textContent = activeSection === 'all' ? 'جميع الأقسام' : 'قسم ' + LABELS[activeSection];
+  $('count').textContent = shown.length + ' عنصر';
   $('empty').classList.toggle('hidden', shown.length > 0);
-  $('empty').textContent = q ? 'مفيش هدايا مطابقة للبحث.' : 'لا توجد هدايا منشورة حتى الآن.';
   $('gallery').replaceChildren(...shown.map(g => {
     const card = el('article', undefined, 'card');
     if (g.dataUri) {
@@ -647,7 +708,7 @@ function render(){
       media.append(v); card.append(media);
     }
     const info = el('div', undefined, 'info');
-    info.append(el('b', g.name), el('div', g.category || 'هدايا', 'muted'));
+    info.append(el('b', g.name), el('div', (LABELS[g.section || 'gifts'] || 'الهدايا') + (g.category ? ' · ' + g.category : ''), 'muted'));
     if (g.price !== null && g.price !== undefined && g.price !== '') {
       info.append(el('div', '$' + Number(g.price).toFixed(2), 'price'));
     }
@@ -656,6 +717,7 @@ function render(){
   }));
 }
 $('search').oninput = render;
+renderTabs();
 render();
 </script>
 </body>
@@ -677,7 +739,7 @@ const upload = multer({
   limits: {
     fileSize: MAX_VIDEO_BYTES,
     files: 1,
-    fields: 12,
+    fields: 14,
   },
   fileFilter: (_req, file, cb) => {
     const lowerName = file.originalname.toLowerCase();
@@ -790,14 +852,14 @@ async function startServer(): Promise<void> {
   app.get('/api/gifts/:id/code', requireAdmin, (req, res) => {
     const id = req.params.id;
     if (!SAFE_GIFT_ID_RE.test(id)) {
-      res.status(400).json({ error: 'معرّف الهدية غير صالح.' });
+      res.status(400).json({ error: 'معرّف العنصر غير صالح.' });
       return;
     }
 
     const gifts = readGiftsCatalog();
     const gift = gifts.find((g) => g.id === id);
     if (!gift) {
-      res.status(404).json({ error: 'الهدية غير موجودة.' });
+      res.status(404).json({ error: 'العنصر غير موجود.' });
       return;
     }
 
@@ -830,16 +892,17 @@ async function startServer(): Promise<void> {
   app.patch('/api/gifts/:id', requireAdmin, async (req, res) => {
     const id = req.params.id;
     if (!SAFE_GIFT_ID_RE.test(id)) {
-      res.status(400).json({ error: 'معرّف الهدية غير صالح.' });
+      res.status(400).json({ error: 'معرّف العنصر غير صالح.' });
       return;
     }
 
     const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     const rawCategory = typeof req.body?.category === 'string' ? req.body.category.trim() : '';
     const rawPrice = typeof req.body?.price === 'string' ? req.body.price.trim() : '';
+    const section = normalizeSection(req.body?.section);
 
     if (!rawName || rawName.length > 100) {
-      res.status(400).json({ error: 'اكتب اسم الهدية (بحد أقصى 100 حرف).' });
+      res.status(400).json({ error: 'اكتب الاسم (بحد أقصى 100 حرف).' });
       return;
     }
     if (rawCategory.length > 60) {
@@ -861,7 +924,9 @@ async function startServer(): Promise<void> {
         if (!target) return null;
 
         const next = current.map((g) =>
-          g.id === id ? { ...g, name: rawName, price: rawPrice, category: rawCategory } : g
+          g.id === id
+            ? { ...g, name: rawName, price: rawPrice, category: rawCategory, section }
+            : g
         );
 
         const mp4Path = resolveInside(PUBLIC_GIFTS_DIR, `${id}.mp4`);
@@ -870,6 +935,7 @@ async function startServer(): Promise<void> {
             name: rawName,
             price: rawPrice,
             category: rawCategory,
+            section,
             createdAt: target.createdAt || Date.now(),
           });
         }
@@ -879,12 +945,12 @@ async function startServer(): Promise<void> {
       });
 
       if (!updated) {
-        res.status(404).json({ error: 'الهدية غير موجودة.' });
+        res.status(404).json({ error: 'العنصر غير موجود.' });
         return;
       }
       res.json({ gifts: updated });
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'تعذر تحديث بيانات الهدية.';
+      const message = err instanceof Error ? err.message : 'تعذر تحديث البيانات.';
       res.status(500).json({ error: message });
     }
   });
@@ -935,6 +1001,7 @@ async function startServer(): Promise<void> {
                 name: gift.name,
                 price: gift.price,
                 category: gift.category,
+                section: normalizeSection(gift.section),
                 createdAt: gift.createdAt || Date.now(),
               });
               const savingsPercent =
@@ -944,6 +1011,7 @@ async function startServer(): Promise<void> {
               optimizedCount += 1;
               updated.push({
                 ...gift,
+                section: normalizeSection(gift.section),
                 codePath: codeResult.codePath,
                 embeddedInCode: codeResult.embeddedInCode,
                 sha256: codeResult.sha256,
@@ -960,10 +1028,12 @@ async function startServer(): Promise<void> {
                 name: gift.name,
                 price: gift.price,
                 category: gift.category,
+                section: normalizeSection(gift.section),
                 createdAt: gift.createdAt || Date.now(),
               });
               updated.push({
                 ...gift,
+                section: normalizeSection(gift.section),
                 codePath: codeResult.codePath,
                 embeddedInCode: codeResult.embeddedInCode,
                 sha256: codeResult.sha256,
@@ -1018,6 +1088,7 @@ async function startServer(): Promise<void> {
         const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
         const rawCategory = typeof req.body?.category === 'string' ? req.body.category.trim() : '';
         const rawPrice = typeof req.body?.price === 'string' ? req.body.price.trim() : '';
+        const section = normalizeSection(req.body?.section);
         const rawFormatMode =
           typeof req.body?.formatMode === 'string' ? req.body.formatMode.trim() : 'portrait-4-5';
         const rawCompression =
@@ -1030,7 +1101,7 @@ async function startServer(): Promise<void> {
           rawCompression === 'balanced' ? 'balanced' : 'ultra';
 
         if (!rawName || rawName.length > 100) {
-          res.status(400).json({ error: 'اكتب اسم الهدية (بحد أقصى 100 حرف).' });
+          res.status(400).json({ error: 'اكتب الاسم (بحد أقصى 100 حرف).' });
           return;
         }
 
@@ -1078,6 +1149,7 @@ async function startServer(): Promise<void> {
             name: rawName,
             price: rawPrice,
             category: rawCategory,
+            section,
             createdAt,
           });
 
@@ -1091,6 +1163,7 @@ async function startServer(): Promise<void> {
             name: rawName,
             price: rawPrice,
             category: rawCategory,
+            section,
             videoUrl: `/gifts/${targetFileName}`,
             codePath: codeResult.codePath,
             embeddedInCode: codeResult.embeddedInCode,
@@ -1133,7 +1206,7 @@ async function startServer(): Promise<void> {
   app.delete('/api/gifts/:id', requireAdmin, async (req, res) => {
     const id = req.params.id;
     if (!SAFE_GIFT_ID_RE.test(id)) {
-      res.status(400).json({ error: 'معرّف الهدية غير صالح.' });
+      res.status(400).json({ error: 'معرّف العنصر غير صالح.' });
       return;
     }
 
@@ -1149,7 +1222,7 @@ async function startServer(): Promise<void> {
       });
 
       if (!result) {
-        res.status(404).json({ error: 'الهدية غير موجودة.' });
+        res.status(404).json({ error: 'العنصر غير موجود.' });
         return;
       }
 
@@ -1171,7 +1244,7 @@ async function startServer(): Promise<void> {
 
       res.json({ gifts: result.next });
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'تعذر حذف الهدية.';
+      const message = err instanceof Error ? err.message : 'تعذر حذف العنصر.';
       res.status(500).json({ error: message });
     }
   });

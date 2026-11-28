@@ -1,11 +1,13 @@
 export type VideoFormatMode = 'auto' | 'portrait-4-5';
 export type CompressionLevel = 'ultra' | 'balanced';
+export type StoreSection = 'gifts' | 'frames' | 'vip' | 'ribbons';
 
 export interface GiftItem {
   id: string;
   name: string;
   price: string;
   category: string;
+  section?: StoreSection;
   videoUrl: string;
   codePath: string;
   embeddedInCode: boolean;

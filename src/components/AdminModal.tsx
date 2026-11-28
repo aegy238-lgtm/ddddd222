@@ -13,7 +13,8 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import type { CompressionLevel, GiftItem, VideoFormatMode } from '../data/gifts';
+import type { CompressionLevel, GiftItem, StoreSection, VideoFormatMode } from '../data/gifts';
+import { normalizeSection, STORE_SECTION_MAP, STORE_SECTIONS } from '../data/sections';
 import {
   downloadStandaloneHtml,
   fetchAdminStatus,
@@ -32,6 +33,7 @@ interface AdminModalProps {
   isOpen: boolean;
   onClose: () => void;
   gifts: GiftItem[];
+  initialUploadSection?: StoreSection;
   adminToken: string | null;
   onAuthChange: (token: string | null) => void;
   onGiftsUpdated: (gifts: GiftItem[]) => void;
@@ -43,6 +45,7 @@ interface QueueEntry {
   name: string;
   price: string;
   category: string;
+  section: StoreSection;
   state: 'pending' | 'uploading' | 'processing' | 'done' | 'error';
   progress: number;
   error?: string;
@@ -64,7 +67,7 @@ function formatFileSize(bytes: number): string {
 function cleanNameFromFile(fileName: string): string {
   const withoutExt = fileName.replace(/\.[^/.]+$/, '');
   const normalized = withoutExt.replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
-  return (normalized || 'هدية').slice(0, 100);
+  return (normalized || 'عنصر').slice(0, 100);
 }
 
 function isSupportedVideoFile(file: File): boolean {
@@ -82,6 +85,7 @@ export function AdminModal({
   isOpen,
   onClose,
   gifts,
+  initialUploadSection = 'gifts',
   adminToken,
   onAuthChange,
   onGiftsUpdated,
@@ -92,6 +96,7 @@ export function AdminModal({
   const [authError, setAuthError] = useState('');
   const [isSubmittingAuth, setIsSubmittingAuth] = useState(false);
 
+  const [uploadSection, setUploadSection] = useState<StoreSection>(initialUploadSection);
   const [defaultCategory, setDefaultCategory] = useState('');
   const [defaultPrice, setDefaultPrice] = useState('');
   const [formatMode, setFormatMode] = useState<VideoFormatMode>('portrait-4-5');
@@ -100,6 +105,8 @@ export function AdminModal({
   const [isDragging, setIsDragging] = useState(false);
   const [isProcessingBatch, setIsProcessingBatch] = useState(false);
   const [status, setStatus] = useState('');
+
+  const [adminSectionFilter, setAdminSectionFilter] = useState<'all' | StoreSection>('all');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [codePreviewId, setCodePreviewId] = useState<string | null>(null);
@@ -111,10 +118,17 @@ export function AdminModal({
   const [editName, setEditName] = useState('');
   const [editPrice, setEditPrice] = useState('');
   const [editCategory, setEditCategory] = useState('');
+  const [editSection, setEditSection] = useState<StoreSection>('gifts');
   const [isSavingEdit, setIsSavingEdit] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const cancelBatchRef = useRef(false);
+
+  useEffect(() => {
+    if (isOpen) {
+      setUploadSection(initialUploadSection);
+    }
+  }, [isOpen, initialUploadSection]);
 
   useEffect(() => {
     if (!isOpen) {
@@ -163,6 +177,19 @@ export function AdminModal({
     [gifts]
   );
 
+  const sectionCounts = useMemo(() => {
+    const counts: Record<StoreSection, number> = { gifts: 0, frames: 0, vip: 0, ribbons: 0 };
+    for (const g of gifts) {
+      counts[normalizeSection(g.section)] += 1;
+    }
+    return counts;
+  }, [gifts]);
+
+  const filteredPublished = useMemo(() => {
+    if (adminSectionFilter === 'all') return gifts;
+    return gifts.filter((g) => normalizeSection(g.section) === adminSectionFilter);
+  }, [gifts, adminSectionFilter]);
+
   const pendingCount = useMemo(
     () => queue.filter((q) => q.state === 'pending' || q.state === 'error').length,
     [queue]
@@ -177,6 +204,14 @@ export function AdminModal({
 
   const isAuthenticated = Boolean(adminToken && adminStatus?.authenticated);
   const isBusy = isProcessingBatch || isRecompressing;
+
+  const handleBatchSectionChange = (nextSection: StoreSection) => {
+    setUploadSection(nextSection);
+    // Sync pending queue items to the newly chosen section
+    setQueue((prev) =>
+      prev.map((item) => (item.state === 'pending' ? { ...item, section: nextSection } : item))
+    );
+  };
 
   const addFilesToQueue = (filesList: FileList | File[]) => {
     const files = Array.from(filesList);
@@ -196,6 +231,7 @@ export function AdminModal({
         name: cleanNameFromFile(file.name),
         price: defaultPrice.trim(),
         category: defaultCategory.trim(),
+        section: uploadSection,
         state: 'pending',
         progress: 0,
       });
@@ -203,10 +239,11 @@ export function AdminModal({
 
     if (accepted.length > 0) {
       setQueue((prev) => [...prev, ...accepted]);
+      const secLabel = STORE_SECTION_MAP[uploadSection].label;
       setStatus(
         skippedCount > 0
-          ? `تمت إضافة ${accepted.length} فيديو للقائمة وتجاهل ${skippedCount} ملف غير مدعوم أو أكبر من 200 MB.`
-          : `تمت إضافة ${accepted.length} فيديو جاهز للضغط والدمج بالكود.`
+          ? `تمت إضافة ${accepted.length} فيديو لقسم «${secLabel}» وتجاهل ${skippedCount} ملف غير مدعوم أو أكبر من 200 MB.`
+          : `تمت إضافة ${accepted.length} فيديو لقسم «${secLabel}» جاهزة للضغط والدمج بالكود.`
       );
     } else if (skippedCount > 0) {
       setStatus('يرجى اختيار فيديوهات MP4 صالحة بحجم أقل من 200 ميجابايت.');
@@ -273,13 +310,16 @@ export function AdminModal({
       const finalName = item.name.trim() || cleanNameFromFile(item.file.name);
       const finalCategory = item.category.trim() || defaultCategory.trim();
       const finalPrice = item.price.trim() !== '' ? item.price.trim() : defaultPrice.trim();
+      const finalSection = item.section || uploadSection;
 
       setQueue((prev) =>
         prev.map((q) =>
           q.uid === item.uid ? { ...q, state: 'uploading', progress: 0, error: undefined } : q
         )
       );
-      setStatus(`معالجة الفيديو ${index + 1} من ${targets.length}: «${finalName}»...`);
+      setStatus(
+        `معالجة ${index + 1} من ${targets.length}: «${finalName}» في قسم ${STORE_SECTION_MAP[finalSection].label}...`
+      );
 
       try {
         const result = await uploadAndEmbedGift(
@@ -287,6 +327,7 @@ export function AdminModal({
             name: finalName,
             price: finalPrice,
             category: finalCategory,
+            section: finalSection,
             formatMode,
             compressionLevel,
             file: item.file,
@@ -391,9 +432,9 @@ export function AdminModal({
         setCodePreviewId(null);
         setCodePreview(null);
       }
-      setStatus('تم حذف الهدية وملف الكود الخاص بها نهائيًا.');
+      setStatus('تم حذف العنصر وملف الكود الخاص به نهائيًا.');
     } catch (err) {
-      setStatus(err instanceof Error ? err.message : 'تعذر حذف الهدية.');
+      setStatus(err instanceof Error ? err.message : 'تعذر حذف العنصر.');
     } finally {
       setDeletingId(null);
     }
@@ -422,21 +463,28 @@ export function AdminModal({
     if (!adminToken) return;
     const trimmed = editName.trim();
     if (!trimmed) {
-      setStatus('اكتب اسم الهدية.');
+      setStatus('اكتب الاسم.');
       return;
     }
     setIsSavingEdit(true);
     try {
       const updated = await updateGiftMetadata(
         id,
-        { name: trimmed, price: editPrice.trim(), category: editCategory.trim() },
+        {
+          name: trimmed,
+          price: editPrice.trim(),
+          category: editCategory.trim(),
+          section: editSection,
+        },
         adminToken
       );
       onGiftsUpdated(updated);
       setEditingId(null);
-      setStatus(`تم تحديث بيانات «${trimmed}» وحفظها داخل الكود.`);
+      setStatus(
+        `تم تحديث «${trimmed}» في قسم «${STORE_SECTION_MAP[editSection].label}» وحفظه داخل الكود.`
+      );
     } catch (err) {
-      setStatus(err instanceof Error ? err.message : 'تعذر تحديث الهدية.');
+      setStatus(err instanceof Error ? err.message : 'تعذر تحديث البيانات.');
     } finally {
       setIsSavingEdit(false);
     }
@@ -447,7 +495,7 @@ export function AdminModal({
     setIsExporting(true);
     try {
       await downloadStandaloneHtml(adminToken);
-      setStatus('تم تحميل نسخة HTML مستقلة تحتوي على جميع الفيديوهات مدمجة ككود دائم.');
+      setStatus('تم تحميل نسخة HTML مستقلة تحتوي على جميع الأقسام والفيديوهات مدمجة ككود دائم.');
     } catch (err) {
       setStatus(err instanceof Error ? err.message : 'تعذر تصدير النسخة المدمجة.');
     } finally {
@@ -457,7 +505,7 @@ export function AdminModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-3"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-3"
       role="dialog"
       aria-modal="true"
       aria-labelledby="admin-modal-title"
@@ -465,10 +513,10 @@ export function AdminModal({
         if (e.target === e.currentTarget && !isBusy) onClose();
       }}
     >
-      <div className="w-full max-w-[700px] max-h-[92vh] flex flex-col rounded-[17px] border border-[#735a32] bg-[#17161b] text-white shadow-2xl overflow-hidden">
-        <div className="px-4 py-3.5 border-b border-[#39333a] flex items-center justify-between gap-3 shrink-0">
+      <div className="w-full max-w-[740px] max-h-[92vh] flex flex-col rounded-[18px] border border-[#735a32] bg-[#141318] text-white shadow-2xl overflow-hidden">
+        <div className="px-5 py-4 border-b border-white/10 flex items-center justify-between gap-3 shrink-0">
           <h2 id="admin-modal-title" className="text-[17px] font-bold text-[#f3d99a]">
-            إدارة المتجر · الرفع المتعدد والدمج بالكود
+            لوحة الإدارة · إدارة الأقسام والرفع بالكود
           </h2>
           <div className="flex items-center gap-2 shrink-0">
             {isAuthenticated ? (
@@ -479,7 +527,7 @@ export function AdminModal({
                   onAuthChange(null);
                   setStatus('');
                 }}
-                className="inline-flex items-center gap-1.5 rounded-[10px] border border-[#514a52] bg-[#242229] hover:bg-[#2f2c35] px-3 py-2 text-xs font-bold text-[#d1c8ba] transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-[10px] border border-white/15 bg-[#1f1e26] hover:bg-[#2a2833] px-3 py-2 text-xs font-bold text-[#d1c8ba] transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
               >
                 <LogOut className="w-3.5 h-3.5" />
                 <span>خروج</span>
@@ -489,7 +537,7 @@ export function AdminModal({
               type="button"
               disabled={isBusy}
               onClick={onClose}
-              className="inline-flex items-center gap-1.5 rounded-[10px] border border-[#514a52] bg-[#242229] hover:bg-[#2f2c35] px-3.5 py-2 text-sm font-bold text-[#eee] transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-[10px] border border-white/15 bg-[#1f1e26] hover:bg-[#2a2833] px-3.5 py-2 text-sm font-bold text-[#eee] transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
             >
               <X className="w-4 h-4" />
               <span>إغلاق</span>
@@ -497,17 +545,17 @@ export function AdminModal({
           </div>
         </div>
 
-        <div className="p-4 flex flex-col gap-4 overflow-y-auto">
+        <div className="p-5 flex flex-col gap-5 overflow-y-auto">
           {checkingAuth ? (
-            <div className="py-8 text-center text-sm text-[#aaa39a]">
+            <div className="py-10 text-center text-sm text-[#a49d94]">
               جارٍ التحقق من صلاحيات الإدارة...
             </div>
           ) : !isAuthenticated ? (
             <form onSubmit={handleAuthSubmit} className="flex flex-col gap-3.5 py-2">
-              <div className="p-3 rounded-[10px] bg-[#292116] border border-[#66502d] text-[#e8d6af] text-[13px] leading-[1.75]">
+              <div className="p-3.5 rounded-xl bg-[#241d12] border border-[#66502d] text-[#e8d6af] text-[13px] leading-[1.75]">
                 {adminStatus?.needsSetup
-                  ? 'لأن الهدايا تُضغط وتُحوَّل إلى كود دائم وتظهر لجميع الزوار في العرض الخارجي، أنشئ كلمة مرور للوحة الإدارة أولًا لحماية المتجر.'
-                  : 'أدخل كلمة مرور الإدارة لرفع دفعات الفيديوهات أو إدارة الهدايا المحفوظة داخل الكود.'}
+                  ? 'لأن الفيديوهات تُضغط وتُدمج بشكل دائم داخل الكود وتظهر لجميع الزوار، أنشئ كلمة مرور للوحة الإدارة أولًا.'
+                  : 'أدخل كلمة مرور الإدارة لرفع الفيديوهات وتوزيعها على أقسام المتجر.'}
               </div>
 
               <div>
@@ -524,7 +572,7 @@ export function AdminModal({
                     if (authError) setAuthError('');
                   }}
                   placeholder="••••••••"
-                  className="w-full bg-[#101015] text-white placeholder:text-[#7c756d] border border-[#4b444c] focus:border-[#d8b56b] focus:outline-none rounded-[10px] px-3 py-2.5 text-[15px] transition-colors"
+                  className="w-full bg-[#0d0d12] text-white placeholder:text-[#7c756d] border border-white/15 focus:border-[#d8b56b] focus:outline-none rounded-[10px] px-3.5 py-2.5 text-[15px] transition-colors"
                 />
               </div>
 
@@ -537,7 +585,7 @@ export function AdminModal({
               <button
                 type="submit"
                 disabled={isSubmittingAuth}
-                className="gold-btn w-full inline-flex items-center justify-center gap-2 py-3 px-4 rounded-[11px] font-extrabold text-[15px] transition-all cursor-pointer disabled:opacity-65"
+                className="gold-btn w-full inline-flex items-center justify-center gap-2 py-3 px-4 rounded-[11px] font-extrabold text-[15px] cursor-pointer disabled:opacity-65"
               >
                 <Lock className="w-4 h-4" />
                 <span>
@@ -551,15 +599,37 @@ export function AdminModal({
             </form>
           ) : (
             <>
-              <div className="p-3 rounded-[10px] bg-[#292116] border border-[#66502d] text-[#e8d6af] text-[12.5px] leading-[1.75]">
-                اختر أو اسحب أي عدد من الفيديوهات دفعة واحدة. يتم ضغط كل فيديو إلى حجم بالغ الصغر وتشفيره/تحويله إلى كود برمجي دائم داخل المشروع ثم عرضه فورًا في المعرض الخارجي بدون أي قاعدة بيانات.
-              </div>
+              <form onSubmit={handleStartBatch} className="flex flex-col gap-4">
+                <div>
+                  <span className="block text-[13px] text-[#f3d99a] mb-2 font-bold">
+                    1. حدد القسم الذي ستظهر فيه الفيديوهات
+                  </span>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    {STORE_SECTIONS.map((sec) => {
+                      const active = uploadSection === sec.id;
+                      return (
+                        <button
+                          key={sec.id}
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleBatchSectionChange(sec.id)}
+                          className={`px-3 py-2.5 rounded-xl text-sm font-bold border transition-colors cursor-pointer whitespace-nowrap ${
+                            active
+                              ? 'bg-[#2b2214] border-[#d8b56b] text-[#f3d99a]'
+                              : 'bg-[#0e0e13] border-white/10 text-[#b8b0a6] hover:border-white/25 hover:text-white'
+                          }`}
+                        >
+                          {sec.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
 
-              <form onSubmit={handleStartBatch} className="flex flex-col gap-3">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label htmlFor="batch-category" className="block text-[13px] text-[#d1c3a7] mb-1.5 font-semibold">
-                      التصنيف الافتراضي للدفعة
+                      التصنيف الفرعي (اختياري)
                     </label>
                     <input
                       id="batch-category"
@@ -567,15 +637,15 @@ export function AdminModal({
                       maxLength={60}
                       value={defaultCategory}
                       onChange={(e) => setDefaultCategory(e.target.value)}
-                      placeholder="مثال: ملكي"
+                      placeholder="مثال: ملكي · ذهبي · حصري"
                       disabled={isBusy}
-                      className="w-full bg-[#101015] text-white placeholder:text-[#7c756d] border border-[#4b444c] focus:border-[#d8b56b] focus:outline-none rounded-[10px] px-3 py-2 text-sm transition-colors"
+                      className="w-full bg-[#0d0d12] text-white placeholder:text-[#746e66] border border-white/15 focus:border-[#d8b56b] focus:outline-none rounded-[10px] px-3 py-2 text-sm transition-colors"
                     />
                   </div>
 
                   <div>
                     <label htmlFor="batch-price" className="block text-[13px] text-[#d1c3a7] mb-1.5 font-semibold">
-                      السعر الافتراضي بالدولار (اختياري)
+                      السعر بالدولار (اختياري)
                     </label>
                     <input
                       id="batch-price"
@@ -586,7 +656,7 @@ export function AdminModal({
                       onChange={(e) => setDefaultPrice(e.target.value)}
                       placeholder="10"
                       disabled={isBusy}
-                      className="w-full bg-[#101015] text-white placeholder:text-[#7c756d] border border-[#4b444c] focus:border-[#d8b56b] focus:outline-none rounded-[10px] px-3 py-2 text-sm tabular-nums transition-colors"
+                      className="w-full bg-[#0d0d12] text-white placeholder:text-[#746e66] border border-white/15 focus:border-[#d8b56b] focus:outline-none rounded-[10px] px-3 py-2 text-sm tabular-nums transition-colors"
                     />
                   </div>
                 </div>
@@ -603,8 +673,8 @@ export function AdminModal({
                         onClick={() => setCompressionLevel('ultra')}
                         className={`px-2.5 py-2 rounded-[10px] text-xs font-bold border transition-colors cursor-pointer ${
                           compressionLevel === 'ultra'
-                            ? 'bg-[#2b2316] border-[#947541] text-[#f3d99a]'
-                            : 'bg-[#101015] border-[#4b444c] text-[#aaa39a] hover:text-white'
+                            ? 'bg-[#2b2214] border-[#947541] text-[#f3d99a]'
+                            : 'bg-[#0d0d12] border-white/15 text-[#a49d94] hover:text-white'
                         }`}
                       >
                         ضغط فائق (لا يُذكر)
@@ -615,8 +685,8 @@ export function AdminModal({
                         onClick={() => setCompressionLevel('balanced')}
                         className={`px-2.5 py-2 rounded-[10px] text-xs font-bold border transition-colors cursor-pointer ${
                           compressionLevel === 'balanced'
-                            ? 'bg-[#2b2316] border-[#947541] text-[#f3d99a]'
-                            : 'bg-[#101015] border-[#4b444c] text-[#aaa39a] hover:text-white'
+                            ? 'bg-[#2b2214] border-[#947541] text-[#f3d99a]'
+                            : 'bg-[#0d0d12] border-white/15 text-[#a49d94] hover:text-white'
                         }`}
                       >
                         متوازن (جودة أعلى)
@@ -635,8 +705,8 @@ export function AdminModal({
                         onClick={() => setFormatMode('portrait-4-5')}
                         className={`px-2.5 py-2 rounded-[10px] text-xs font-bold border transition-colors cursor-pointer ${
                           formatMode === 'portrait-4-5'
-                            ? 'bg-[#2b2316] border-[#947541] text-[#f3d99a]'
-                            : 'bg-[#101015] border-[#4b444c] text-[#aaa39a] hover:text-white'
+                            ? 'bg-[#2b2214] border-[#947541] text-[#f3d99a]'
+                            : 'bg-[#0d0d12] border-white/15 text-[#a49d94] hover:text-white'
                         }`}
                       >
                         قالب المعرض (4:5)
@@ -647,8 +717,8 @@ export function AdminModal({
                         onClick={() => setFormatMode('auto')}
                         className={`px-2.5 py-2 rounded-[10px] text-xs font-bold border transition-colors cursor-pointer ${
                           formatMode === 'auto'
-                            ? 'bg-[#2b2316] border-[#947541] text-[#f3d99a]'
-                            : 'bg-[#101015] border-[#4b444c] text-[#aaa39a] hover:text-white'
+                            ? 'bg-[#2b2214] border-[#947541] text-[#f3d99a]'
+                            : 'bg-[#0d0d12] border-white/15 text-[#a49d94] hover:text-white'
                         }`}
                       >
                         الأبعاد الأصلية
@@ -699,23 +769,23 @@ export function AdminModal({
                     }}
                     className={`rounded-xl border border-dashed p-5 text-center transition-colors cursor-pointer ${
                       isDragging
-                        ? 'border-[#f3d99a] bg-[#2b2316]/60'
-                        : 'border-[#66502d] bg-[#101015] hover:border-[#d8b56b]'
+                        ? 'border-[#f3d99a] bg-[#2b2214]/60'
+                        : 'border-[#66502d] bg-[#0d0d12] hover:border-[#d8b56b]'
                     } ${isBusy ? 'opacity-60 pointer-events-none' : ''}`}
                   >
                     <Film className="w-6 h-6 text-[#f3d99a] mx-auto mb-2" />
                     <div className="text-sm font-bold text-[#f7f2e8]">
-                      اضغط لاختيار عدد كبير من الفيديوهات أو اسحبها هنا
+                      اختر أو اسحب الفيديوهات لإضافتها إلى قسم «{STORE_SECTION_MAP[uploadSection].label}»
                     </div>
-                    <div className="text-xs text-[#aaa39a] mt-1">
-                      MP4 / MOV / WebM · يمكنك اختيار 10 أو 50 أو أكثر دفعة واحدة (حتى 200 MB للفيديو)
+                    <div className="text-xs text-[#a49d94] mt-1">
+                      MP4 / MOV / WebM · رفع متعدد مع ضغط فائق ودمج دائم داخل الكود
                     </div>
                   </div>
                 </div>
 
                 {queue.length > 0 ? (
-                  <div className="rounded-xl border border-[#39333a] bg-[#111116] p-3 flex flex-col gap-2">
-                    <div className="flex items-center justify-between gap-2 text-xs text-[#aaa39a]">
+                  <div className="rounded-xl border border-white/10 bg-[#0e0e13] p-3 flex flex-col gap-2">
+                    <div className="flex items-center justify-between gap-2 text-xs text-[#a49d94]">
                       <span className="font-bold text-[#f3d99a] tabular-nums">
                         قائمة الرفع ({queue.length} فيديو · مكتمل {completedCount})
                       </span>
@@ -734,9 +804,9 @@ export function AdminModal({
                       {queue.map((item) => (
                         <div
                           key={item.uid}
-                          className="p-2.5 rounded-lg bg-[#17161b] border border-[#39333a] flex flex-col gap-2"
+                          className="p-2.5 rounded-lg bg-[#16151c] border border-white/10 flex flex-col gap-2"
                         >
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
                             <input
                               type="text"
                               maxLength={100}
@@ -748,9 +818,27 @@ export function AdminModal({
                                   prev.map((q) => (q.uid === item.uid ? { ...q, name: val } : q))
                                 );
                               }}
-                              aria-label="اسم الهدية"
-                              className="flex-1 min-w-0 bg-[#101015] text-white border border-[#3f3941] focus:border-[#d8b56b] focus:outline-none rounded-md px-2.5 py-1.5 text-xs font-semibold"
+                              aria-label="الاسم"
+                              className="flex-1 min-w-[140px] bg-[#0d0d12] text-white border border-white/15 focus:border-[#d8b56b] focus:outline-none rounded-md px-2.5 py-1.5 text-xs font-semibold"
                             />
+                            <select
+                              value={item.section}
+                              disabled={isProcessingBatch || item.state === 'done'}
+                              onChange={(e) => {
+                                const val = normalizeSection(e.target.value);
+                                setQueue((prev) =>
+                                  prev.map((q) => (q.uid === item.uid ? { ...q, section: val } : q))
+                                );
+                              }}
+                              aria-label="القسم"
+                              className="bg-[#0d0d12] text-[#f3d99a] border border-white/15 focus:border-[#d8b56b] focus:outline-none rounded-md px-2 py-1.5 text-xs font-bold"
+                            >
+                              {STORE_SECTIONS.map((s) => (
+                                <option key={s.id} value={s.id}>
+                                  {s.label}
+                                </option>
+                              ))}
+                            </select>
                             <input
                               type="number"
                               min="0"
@@ -765,7 +853,7 @@ export function AdminModal({
                               }}
                               placeholder="$"
                               aria-label="السعر"
-                              className="w-16 bg-[#101015] text-white border border-[#3f3941] focus:border-[#d8b56b] focus:outline-none rounded-md px-2 py-1.5 text-xs tabular-nums"
+                              className="w-16 bg-[#0d0d12] text-white border border-white/15 focus:border-[#d8b56b] focus:outline-none rounded-md px-2 py-1.5 text-xs tabular-nums"
                             />
                             {!isProcessingBatch && item.state !== 'done' ? (
                               <button
@@ -774,7 +862,7 @@ export function AdminModal({
                                   setQueue((prev) => prev.filter((q) => q.uid !== item.uid))
                                 }
                                 aria-label="إزالة من القائمة"
-                                className="p-1.5 rounded-md bg-[#242229] hover:bg-[#312e38] text-[#aaa39a] hover:text-white cursor-pointer"
+                                className="p-1.5 rounded-md bg-[#22212a] hover:bg-[#312e38] text-[#a49d94] hover:text-white cursor-pointer"
                               >
                                 <X className="w-3.5 h-3.5" />
                               </button>
@@ -783,7 +871,7 @@ export function AdminModal({
                             ) : null}
                           </div>
 
-                          <div className="flex items-center justify-between gap-2 text-[11px] text-[#aaa39a]">
+                          <div className="flex items-center justify-between gap-2 text-[11px] text-[#a49d94]">
                             <span className="truncate">{item.file.name}</span>
                             <span className="tabular-nums shrink-0">
                               {item.state === 'done' && item.resultSize != null ? (
@@ -804,7 +892,7 @@ export function AdminModal({
                           </div>
 
                           {item.state === 'uploading' || item.state === 'processing' ? (
-                            <div className="w-full bg-[#101015] rounded-full h-1.5 overflow-hidden">
+                            <div className="w-full bg-[#0d0d12] rounded-full h-1.5 overflow-hidden">
                               <div
                                 className="h-full bg-gradient-to-l from-[#f3d99a] to-[#b48a42] transition-all duration-200"
                                 style={{
@@ -827,16 +915,16 @@ export function AdminModal({
                   <button
                     type="submit"
                     disabled={isBusy || pendingCount === 0}
-                    className="gold-btn flex-1 inline-flex items-center justify-center gap-2 py-3 px-4 rounded-[11px] font-extrabold text-[15px] transition-all cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed"
+                    className="gold-btn flex-1 inline-flex items-center justify-center gap-2 py-3 px-4 rounded-[11px] font-extrabold text-[15px] cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed"
                   >
                     <Upload className="w-4 h-4" />
                     <span>
                       {isProcessingBatch
                         ? 'جارٍ ضغط وتشفير ودمج الفيديوهات...'
                         : pendingCount > 1
-                          ? `ضغط وتشفير ودمج (${pendingCount}) فيديو داخل الكود`
+                          ? `ضغط ودمج (${pendingCount}) فيديو داخل الكود`
                           : pendingCount === 1
-                            ? 'ضغط وتشفير ودمج الفيديو داخل الكود'
+                            ? 'ضغط ودمج الفيديو داخل الكود'
                             : 'اختر الفيديوهات للبدء'}
                     </span>
                   </button>
@@ -856,14 +944,14 @@ export function AdminModal({
                 </div>
               </form>
 
-              <div className="pt-3 border-t border-[#39333a]">
-                <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+              <div className="pt-4 border-t border-white/10 flex flex-col gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2">
                     <h3 className="font-bold text-[15px] text-[#f7f2e8]">
-                      الهدايا المدمجة بشكل دائم في الكود
+                      العناصر المدمجة في الكود
                     </h3>
-                    <span className="text-xs text-[#aaa39a] tabular-nums">
-                      ({gifts.length} هدية · {formatFileSize(totalLibraryBytes)})
+                    <span className="text-xs text-[#a49d94] tabular-nums">
+                      ({gifts.length} عنصر · {formatFileSize(totalLibraryBytes)})
                     </span>
                   </div>
 
@@ -873,7 +961,7 @@ export function AdminModal({
                         type="button"
                         disabled={isBusy}
                         onClick={handleRecompressAll}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#242229] hover:bg-[#312e38] border border-[#514a52] text-[#e8d6af] text-xs font-bold transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#1f1e26] hover:bg-[#2a2833] border border-white/15 text-[#e8d6af] text-xs font-bold transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
                       >
                         <Minimize2 className="w-3.5 h-3.5" />
                         <span>{isRecompressing ? 'جارٍ الضغط...' : 'ضغط الكل لأصغر حجم'}</span>
@@ -883,7 +971,7 @@ export function AdminModal({
                         type="button"
                         disabled={isExporting || isBusy}
                         onClick={handleExportHtml}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#242229] hover:bg-[#312e38] border border-[#735a32] text-[#f3d99a] text-xs font-bold transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#1f1e26] hover:bg-[#2a2833] border border-[#735a32] text-[#f3d99a] text-xs font-bold transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
                       >
                         <Download className="w-3.5 h-3.5" />
                         <span>{isExporting ? 'جارٍ التصدير...' : 'تحميل HTML مدمج'}</span>
@@ -892,26 +980,63 @@ export function AdminModal({
                   ) : null}
                 </div>
 
-                {gifts.length === 0 ? (
-                  <p className="text-[13px] text-[#aaa39a] py-2">لا توجد هدايا منشورة.</p>
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+                  <button
+                    type="button"
+                    onClick={() => setAdminSectionFilter('all')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors cursor-pointer whitespace-nowrap shrink-0 tabular-nums ${
+                      adminSectionFilter === 'all'
+                        ? 'bg-[#2b2214] border-[#947541] text-[#f3d99a]'
+                        : 'bg-[#0e0e13] border-white/10 text-[#a49d94] hover:text-white'
+                    }`}
+                  >
+                    الكل ({gifts.length})
+                  </button>
+                  {STORE_SECTIONS.map((sec) => (
+                    <button
+                      key={sec.id}
+                      type="button"
+                      onClick={() => setAdminSectionFilter(sec.id)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors cursor-pointer whitespace-nowrap shrink-0 tabular-nums ${
+                        adminSectionFilter === sec.id
+                          ? 'bg-[#2b2214] border-[#947541] text-[#f3d99a]'
+                          : 'bg-[#0e0e13] border-white/10 text-[#a49d94] hover:text-white'
+                      }`}
+                    >
+                      {sec.label} ({sectionCounts[sec.id]})
+                    </button>
+                  ))}
+                </div>
+
+                {filteredPublished.length === 0 ? (
+                  <p className="text-[13px] text-[#a49d94] py-2">
+                    لا توجد عناصر في هذا القسم حتى الآن.
+                  </p>
                 ) : (
                   <div className="flex flex-col gap-2">
-                    {gifts.map((g) => {
+                    {filteredPublished.map((g) => {
                       const isConfirming = confirmDeleteId === g.id;
                       const isDeleting = deletingId === g.id;
                       const isEditing = editingId === g.id;
                       const isShowingCode = codePreviewId === g.id && codePreview;
+                      const secLabel = STORE_SECTION_MAP[normalizeSection(g.section)].label;
 
                       return (
                         <div
                           key={g.id}
-                          className="rounded-[10px] bg-[#111116] border border-[#39333a] overflow-hidden"
+                          className="rounded-[10px] bg-[#0e0e13] border border-white/10 overflow-hidden"
                         >
                           <div className="flex items-center justify-between gap-3 p-2.5">
                             <div className="min-w-0">
                               <div className="font-bold text-sm text-[#f7f2e8] truncate">{g.name}</div>
-                              <div className="text-xs text-[#aaa39a] flex flex-wrap items-center gap-1.5">
-                                <span>{g.category || 'هدايا'}</span>
+                              <div className="text-xs text-[#a49d94] flex flex-wrap items-center gap-1.5">
+                                <span className="text-[#d8b56b] font-semibold">{secLabel}</span>
+                                {g.category ? (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span>{g.category}</span>
+                                  </>
+                                ) : null}
                                 {g.price !== '' && g.price != null ? (
                                   <>
                                     <span aria-hidden="true">·</span>
@@ -925,20 +1050,6 @@ export function AdminModal({
                                   {formatFileSize(g.compressedSize)}
                                   {g.savingsPercent > 0 ? ` (-${g.savingsPercent}%)` : ''}
                                 </span>
-                                {g.width && g.height ? (
-                                  <>
-                                    <span aria-hidden="true">·</span>
-                                    <span className="tabular-nums">
-                                      {g.width}×{g.height}
-                                    </span>
-                                  </>
-                                ) : null}
-                                {g.embeddedInCode ? (
-                                  <>
-                                    <span aria-hidden="true">·</span>
-                                    <span className="text-[#d8b56b]">مدمج ككود دائم</span>
-                                  </>
-                                ) : null}
                               </div>
                             </div>
 
@@ -956,9 +1067,10 @@ export function AdminModal({
                                         setEditName(g.name);
                                         setEditPrice(g.price || '');
                                         setEditCategory(g.category || '');
+                                        setEditSection(normalizeSection(g.section));
                                       }
                                     }}
-                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#242229] hover:bg-[#312e38] border border-[#514a52] text-[#e8d6af] text-xs font-bold transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#1f1e26] hover:bg-[#2a2833] border border-white/15 text-[#e8d6af] text-xs font-bold transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
                                   >
                                     <Pencil className="w-3.5 h-3.5" />
                                     <span>{isEditing ? 'إلغاء' : 'تعديل'}</span>
@@ -968,7 +1080,7 @@ export function AdminModal({
                                     type="button"
                                     disabled={loadingCodeId === g.id || isBusy}
                                     onClick={() => handleToggleCodePreview(g.id)}
-                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#242229] hover:bg-[#312e38] border border-[#514a52] text-[#f3d99a] text-xs font-bold transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#1f1e26] hover:bg-[#2a2833] border border-white/15 text-[#f3d99a] text-xs font-bold transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
                                   >
                                     <Code2 className="w-3.5 h-3.5" />
                                     <span>{codePreviewId === g.id ? 'إخفاء' : 'الكود'}</span>
@@ -990,7 +1102,7 @@ export function AdminModal({
                                     type="button"
                                     disabled={isDeleting}
                                     onClick={() => setConfirmDeleteId(null)}
-                                    className="px-2.5 py-1.5 rounded-lg bg-[#242229] hover:bg-[#312e38] border border-[#514a52] text-[#eee] text-xs font-bold transition-colors cursor-pointer whitespace-nowrap"
+                                    className="px-2.5 py-1.5 rounded-lg bg-[#1f1e26] hover:bg-[#2a2833] border border-white/15 text-[#eee] text-xs font-bold transition-colors cursor-pointer whitespace-nowrap"
                                   >
                                     إلغاء
                                   </button>
@@ -1000,7 +1112,7 @@ export function AdminModal({
                                   type="button"
                                   disabled={isBusy}
                                   onClick={() => setConfirmDeleteId(g.id)}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#242229] hover:bg-[#312e38] border border-[#514a52] text-[#eee] text-xs font-bold transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#1f1e26] hover:bg-[#2a2833] border border-white/15 text-[#eee] text-xs font-bold transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
                                   <span>حذف</span>
@@ -1010,22 +1122,34 @@ export function AdminModal({
                           </div>
 
                           {isEditing ? (
-                            <div className="border-t border-[#39333a] bg-[#16151b] p-2.5 flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                            <div className="border-t border-white/10 bg-[#15141b] p-2.5 flex flex-wrap sm:flex-nowrap items-stretch sm:items-center gap-2">
                               <input
                                 type="text"
                                 maxLength={100}
                                 value={editName}
                                 onChange={(e) => setEditName(e.target.value)}
-                                placeholder="اسم الهدية"
-                                className="flex-1 bg-[#101015] text-white border border-[#4b444c] focus:border-[#d8b56b] focus:outline-none rounded-lg px-2.5 py-1.5 text-xs font-semibold"
+                                placeholder="الاسم"
+                                className="flex-1 min-w-[130px] bg-[#0d0d12] text-white border border-white/15 focus:border-[#d8b56b] focus:outline-none rounded-lg px-2.5 py-1.5 text-xs font-semibold"
                               />
+                              <select
+                                value={editSection}
+                                onChange={(e) => setEditSection(normalizeSection(e.target.value))}
+                                aria-label="القسم"
+                                className="bg-[#0d0d12] text-[#f3d99a] border border-white/15 focus:border-[#d8b56b] focus:outline-none rounded-lg px-2.5 py-1.5 text-xs font-bold"
+                              >
+                                {STORE_SECTIONS.map((s) => (
+                                  <option key={s.id} value={s.id}>
+                                    {s.label}
+                                  </option>
+                                ))}
+                              </select>
                               <input
                                 type="text"
                                 maxLength={60}
                                 value={editCategory}
                                 onChange={(e) => setEditCategory(e.target.value)}
                                 placeholder="التصنيف"
-                                className="sm:w-28 bg-[#101015] text-white border border-[#4b444c] focus:border-[#d8b56b] focus:outline-none rounded-lg px-2.5 py-1.5 text-xs"
+                                className="sm:w-28 bg-[#0d0d12] text-white border border-white/15 focus:border-[#d8b56b] focus:outline-none rounded-lg px-2.5 py-1.5 text-xs"
                               />
                               <input
                                 type="number"
@@ -1033,8 +1157,8 @@ export function AdminModal({
                                 step="0.01"
                                 value={editPrice}
                                 onChange={(e) => setEditPrice(e.target.value)}
-                                placeholder="السعر $"
-                                className="sm:w-20 bg-[#101015] text-white border border-[#4b444c] focus:border-[#d8b56b] focus:outline-none rounded-lg px-2.5 py-1.5 text-xs tabular-nums"
+                                placeholder="$"
+                                className="sm:w-20 bg-[#0d0d12] text-white border border-white/15 focus:border-[#d8b56b] focus:outline-none rounded-lg px-2.5 py-1.5 text-xs tabular-nums"
                               />
                               <button
                                 type="button"
@@ -1048,8 +1172,8 @@ export function AdminModal({
                           ) : null}
 
                           {isShowingCode ? (
-                            <div className="border-t border-[#39333a] bg-[#0a0a0e] p-2.5">
-                              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#aaa39a] mb-1.5" dir="ltr">
+                            <div className="border-t border-white/10 bg-[#09090d] p-2.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#a49d94] mb-1.5" dir="ltr">
                                 <span className="font-mono text-[#f3d99a] truncate">{codePreview.codePath}</span>
                                 <span className="tabular-nums shrink-0">
                                   {codePreview.sha256 ? `SHA256: ${codePreview.sha256.slice(0, 12)}… · ` : ''}
