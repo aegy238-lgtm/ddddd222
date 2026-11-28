@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { ChevronLeft, ChevronRight, X } from 'lucide-react';
 import { VIDEO_CODE_LOADERS, type GiftItem } from '../data/gifts';
 import { normalizeSection, STORE_SECTION_MAP } from '../data/sections';
+import { buildWhatsAppUrl, WhatsAppIcon } from './WhatsAppButton';
 
 interface GiftLightboxProps {
   gift: GiftItem | null;
@@ -137,9 +138,20 @@ export function GiftLightbox({ gift, items, onClose, onSelect }: GiftLightboxPro
           ) : null}
         </div>
 
-        <div className="px-4 py-3 border-t border-white/10 flex items-center justify-between gap-3">
-          <div className="text-base font-extrabold text-[#f3d99a] tabular-nums" dir="ltr">
-            {hasPrice ? `$${Number(gift.price).toFixed(2)}` : 'FAVO COLLECTION'}
+        <div className="px-4 py-3 border-t border-white/10 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="text-base font-extrabold text-[#f3d99a] tabular-nums" dir="ltr">
+              {hasPrice ? `$${Number(gift.price).toFixed(2)}` : 'FAVO COLLECTION'}
+            </div>
+            <a
+              href={buildWhatsAppUrl(`مرحباً، أود الاستفسار عن (${sectionMeta.label}): ${gift.name}`)}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#25D366] hover:bg-[#1ebe5d] text-[#072612] text-xs font-extrabold transition-colors whitespace-nowrap"
+            >
+              <WhatsAppIcon className="w-3.5 h-3.5" />
+              <span>تواصل واتساب</span>
+            </a>
           </div>
 
           {hasMultiple ? (

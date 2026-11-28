@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ChevronLeft,
@@ -11,6 +11,12 @@ import {
 import { AdminModal } from './components/AdminModal';
 import { GiftCard } from './components/GiftCard';
 import { GiftLightbox } from './components/GiftLightbox';
+import {
+  buildWhatsAppUrl,
+  FloatingWhatsAppButton,
+  WHATSAPP_DISPLAY_NUMBER,
+  WhatsAppIcon,
+} from './components/WhatsAppButton';
 import { EMBEDDED_GIFTS, type GiftItem, type StoreSection } from './data/gifts';
 import { normalizeSection, STORE_SECTION_MAP, STORE_SECTIONS } from './data/sections';
 import { fetchGifts } from './lib/api';
@@ -18,12 +24,28 @@ import { fetchGifts } from './lib/api';
 type ActiveSectionFilter = 'all' | StoreSection;
 type SortMode = 'newest' | 'price-asc' | 'price-desc' | 'name';
 
+const PAGE_BATCH_SIZE = 24;
+const SHELF_PREVIEW_LIMIT = 8;
+
+function isStudioDevClient(): boolean {
+  if (!import.meta.env.DEV) return false;
+  if (typeof window === 'undefined') return false;
+  const host = window.location.hostname.toLowerCase();
+  if (!host || host.startsWith('ais-pre-')) return false;
+  return host === 'localhost' || host === '127.0.0.1' || host.startsWith('ais-dev-');
+}
+
 export default function App() {
+  const isDevClient = useMemo(() => isStudioDevClient(), []);
+  const [serverAdminEnabled, setServerAdminEnabled] = useState<boolean>(isDevClient);
+  const canAccessAdmin = isDevClient && serverAdminEnabled;
+
   const [gifts, setGifts] = useState<GiftItem[]>(EMBEDDED_GIFTS);
   const [activeSection, setActiveSection] = useState<ActiveSectionFilter>('all');
   const [search, setSearch] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('الكل');
   const [sortMode, setSortMode] = useState<SortMode>('newest');
+  const [visibleCount, setVisibleCount] = useState<number>(PAGE_BATCH_SIZE);
   const [spotlightIndex, setSpotlightIndex] = useState(0);
   const [lightboxGift, setLightboxGift] = useState<GiftItem | null>(null);
 
@@ -32,12 +54,14 @@ export default function App() {
   const [adminToken, setAdminToken] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(EMBEDDED_GIFTS.length === 0);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
 
   const refreshGifts = useCallback(async () => {
     try {
       setLoadError(null);
-      const liveGifts = await fetchGifts();
-      setGifts(liveGifts);
+      const result = await fetchGifts();
+      setGifts(result.gifts);
+      setServerAdminEnabled(result.adminEnabled);
     } catch (err) {
       if (EMBEDDED_GIFTS.length === 0) {
         setLoadError(err instanceof Error ? err.message : 'تعذر تحميل المعرض.');
@@ -50,6 +74,15 @@ export default function App() {
   useEffect(() => {
     refreshGifts();
   }, [refreshGifts]);
+
+  const handleGiftsAdded = useCallback((added: GiftItem[]) => {
+    if (added.length === 0) return;
+    setGifts((prev) => {
+      const existingIds = new Set(prev.map((g) => g.id));
+      const fresh = added.filter((g) => !existingIds.has(g.id)).reverse();
+      return [...fresh, ...prev];
+    });
+  }, []);
 
   const sectionCounts = useMemo(() => {
     const counts: Record<StoreSection, number> = { gifts: 0, frames: 0, vip: 0, ribbons: 0 };
@@ -123,6 +156,7 @@ export default function App() {
   }, [filteredItems]);
 
   const openAdminForSection = (section: StoreSection = 'gifts') => {
+    if (!canAccessAdmin) return;
     setAdminInitialSection(section);
     setIsAdminOpen(true);
   };
@@ -130,6 +164,7 @@ export default function App() {
   const navigateToSection = (section: ActiveSectionFilter) => {
     setActiveSection(section);
     setSelectedCategory('الكل');
+    setVisibleCount(PAGE_BATCH_SIZE);
     const catalogEl = document.getElementById('catalog');
     if (catalogEl) {
       catalogEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -138,6 +173,27 @@ export default function App() {
 
   const isGroupedShelfView =
     activeSection === 'all' && !search.trim() && selectedCategory === 'الكل';
+
+  useEffect(() => {
+    setVisibleCount(PAGE_BATCH_SIZE);
+  }, [activeSection, search, selectedCategory, sortMode]);
+
+  useEffect(() => {
+    if (isGroupedShelfView || visibleCount >= filteredItems.length) return;
+    const sentinel = loadMoreSentinelRef.current;
+    if (!sentinel || typeof IntersectionObserver === 'undefined') return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setVisibleCount((prev) => Math.min(filteredItems.length, prev + PAGE_BATCH_SIZE));
+        }
+      },
+      { rootMargin: '500px 0px' }
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [isGroupedShelfView, visibleCount, filteredItems.length]);
 
   return (
     <div className="min-h-screen flex flex-col">
@@ -184,16 +240,25 @@ export default function App() {
             ))}
           </nav>
 
-          <button
-            type="button"
-            onClick={() =>
-              openAdminForSection(activeSection === 'all' ? 'gifts' : activeSection)
-            }
-            className="gold-btn inline-flex items-center gap-2 px-4 py-2 rounded-[10px] font-extrabold text-xs sm:text-sm cursor-pointer whitespace-nowrap shrink-0"
-          >
-            <Settings className="w-4 h-4" />
-            <span>لوحة الإدارة</span>
-          </button>
+          {canAccessAdmin ? (
+            <button
+              type="button"
+              onClick={() =>
+                openAdminForSection(activeSection === 'all' ? 'gifts' : activeSection)
+              }
+              className="gold-btn inline-flex items-center gap-2 px-4 py-2 rounded-[10px] font-extrabold text-xs sm:text-sm cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Settings className="w-4 h-4" />
+              <span>لوحة الإدارة</span>
+            </button>
+          ) : (
+            <a
+              href="#catalog"
+              className="text-xs sm:text-sm font-bold text-[#f3d99a] hover:text-white transition-colors whitespace-nowrap shrink-0"
+            >
+              تصفح المعرض
+            </a>
+          )}
         </div>
       </header>
 
@@ -323,16 +388,20 @@ export default function App() {
                   FAVO GIFTS
                 </div>
                 <p className="text-sm text-[#a49d94] max-w-xs m-0 leading-relaxed">
-                  ابدأ برفع الفيديوهات من لوحة الإدارة وتوزيعها على أقسام الهدايا والإطارات وVIP والشرائط.
+                  {canAccessAdmin
+                    ? 'ابدأ برفع الفيديوهات من لوحة الإدارة وتوزيعها على أقسام الهدايا والإطارات وVIP والشرائط.'
+                    : 'معرض FAVO للهدايا والإطارات وشارات VIP والشرائط الرقمية الفاخرة.'}
                 </p>
-                <button
-                  type="button"
-                  onClick={() => openAdminForSection('gifts')}
-                  className="gold-btn mt-1 inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-extrabold cursor-pointer"
-                >
-                  <Upload className="w-3.5 h-3.5" />
-                  <span>رفع أول عنصر</span>
-                </button>
+                {canAccessAdmin ? (
+                  <button
+                    type="button"
+                    onClick={() => openAdminForSection('gifts')}
+                    className="gold-btn mt-1 inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-extrabold cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>رفع أول عنصر</span>
+                  </button>
+                ) : null}
               </div>
             )}
           </div>
@@ -463,7 +532,7 @@ export default function App() {
 
                       <div className="flex items-center gap-4 text-xs">
                         <span className="text-[#a49d94] tabular-nums">
-                          {secItems.length} عنصر
+                          {secItems.length.toLocaleString()} عنصر
                         </span>
                         {secItems.length > 0 ? (
                           <button
@@ -473,7 +542,7 @@ export default function App() {
                           >
                             عرض القسم بالكامل
                           </button>
-                        ) : (
+                        ) : canAccessAdmin ? (
                           <button
                             type="button"
                             onClick={() => openAdminForSection(sec.id)}
@@ -481,31 +550,46 @@ export default function App() {
                           >
                             إضافة إلى {sec.label}
                           </button>
-                        )}
+                        ) : null}
                       </div>
                     </div>
 
                     {secItems.length > 0 ? (
-                      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4 sm:gap-6">
-                        {secItems.map((gift) => (
-                          <GiftCard
-                            key={gift.id}
-                            gift={gift}
-                            onExpand={(item) => setLightboxGift(item)}
-                          />
-                        ))}
-                      </div>
+                      <>
+                        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4 sm:gap-6">
+                          {secItems.slice(0, SHELF_PREVIEW_LIMIT).map((gift) => (
+                            <GiftCard
+                              key={gift.id}
+                              gift={gift}
+                              onExpand={(item) => setLightboxGift(item)}
+                            />
+                          ))}
+                        </div>
+                        {secItems.length > SHELF_PREVIEW_LIMIT ? (
+                          <div className="mt-5 flex justify-center">
+                            <button
+                              type="button"
+                              onClick={() => setActiveSection(sec.id)}
+                              className="px-5 py-2.5 rounded-xl border border-white/15 bg-[#15141b] hover:border-[#d8b56b] text-xs sm:text-sm font-bold text-[#f3d99a] transition-colors cursor-pointer"
+                            >
+                              عرض جميع عناصر قسم {sec.label} ({secItems.length.toLocaleString()})
+                            </button>
+                          </div>
+                        ) : null}
+                      </>
                     ) : (
                       <div className="py-6 px-5 rounded-xl border border-white/8 bg-[#121117]/70 flex flex-wrap items-center justify-between gap-3">
                         <span className="text-sm text-[#a49d94]">{sec.emptyText}</span>
-                        <button
-                          type="button"
-                          onClick={() => openAdminForSection(sec.id)}
-                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#735a32] bg-[#211a10] hover:bg-[#2c2315] text-[#f3d99a] text-xs font-bold transition-colors cursor-pointer whitespace-nowrap"
-                        >
-                          <Upload className="w-3.5 h-3.5" />
-                          <span>رفع في قسم {sec.label}</span>
-                        </button>
+                        {canAccessAdmin ? (
+                          <button
+                            type="button"
+                            onClick={() => openAdminForSection(sec.id)}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#735a32] bg-[#211a10] hover:bg-[#2c2315] text-[#f3d99a] text-xs font-bold transition-colors cursor-pointer whitespace-nowrap"
+                          >
+                            <Upload className="w-3.5 h-3.5" />
+                            <span>رفع في قسم {sec.label}</span>
+                          </button>
+                        ) : null}
                       </div>
                     )}
                   </section>
@@ -528,20 +612,37 @@ export default function App() {
                   </p>
                 </div>
                 <span className="text-xs text-[#a49d94] tabular-nums">
-                  {filteredItems.length} عنصر
+                  {filteredItems.length.toLocaleString()} عنصر
                 </span>
               </div>
 
               {filteredItems.length > 0 ? (
-                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4 sm:gap-6">
-                  {filteredItems.map((gift) => (
-                    <GiftCard
-                      key={gift.id}
-                      gift={gift}
-                      onExpand={(item) => setLightboxGift(item)}
-                    />
-                  ))}
-                </div>
+                <>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4 sm:gap-6">
+                    {filteredItems.slice(0, visibleCount).map((gift) => (
+                      <GiftCard
+                        key={gift.id}
+                        gift={gift}
+                        onExpand={(item) => setLightboxGift(item)}
+                      />
+                    ))}
+                  </div>
+                  {visibleCount < filteredItems.length ? (
+                    <div ref={loadMoreSentinelRef} className="mt-8 flex justify-center">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setVisibleCount((prev) =>
+                            Math.min(filteredItems.length, prev + PAGE_BATCH_SIZE)
+                          )
+                        }
+                        className="px-6 py-2.5 rounded-xl border border-white/15 bg-[#15141b] hover:border-[#d8b56b] text-sm font-bold text-[#f3d99a] transition-colors cursor-pointer"
+                      >
+                        عرض المزيد (المتبقي {(filteredItems.length - visibleCount).toLocaleString()})
+                      </button>
+                    </div>
+                  ) : null}
+                </>
               ) : (
                 <div className="py-10 px-6 rounded-2xl border border-[#594628] bg-[#181511]/70 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
                   <div className="text-[#e6d4ac] text-[15px]">
@@ -551,7 +652,7 @@ export default function App() {
                         ? STORE_SECTION_MAP[activeSection].emptyText
                         : 'لا توجد عناصر منشورة حتى الآن.'}
                   </div>
-                  {activeSection !== 'all' && !search.trim() ? (
+                  {canAccessAdmin && activeSection !== 'all' && !search.trim() ? (
                     <button
                       type="button"
                       onClick={() => openAdminForSection(activeSection)}
@@ -585,19 +686,36 @@ export default function App() {
               </button>
             ))}
           </div>
-          <div>جميع الحقوق محفوظة · FAVO GIFTS</div>
+          <div className="flex items-center gap-4">
+            <a
+              href={buildWhatsAppUrl()}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 text-[#25D366] hover:text-[#4ade80] font-bold transition-colors"
+            >
+              <WhatsAppIcon className="w-4 h-4" />
+              <span dir="ltr">{WHATSAPP_DISPLAY_NUMBER}</span>
+            </a>
+            <span aria-hidden="true">·</span>
+            <span>جميع الحقوق محفوظة · FAVO GIFTS</span>
+          </div>
         </div>
       </footer>
 
-      <AdminModal
-        isOpen={isAdminOpen}
-        onClose={() => setIsAdminOpen(false)}
-        gifts={gifts}
-        initialUploadSection={adminInitialSection}
-        adminToken={adminToken}
-        onAuthChange={setAdminToken}
-        onGiftsUpdated={setGifts}
-      />
+      <FloatingWhatsAppButton />
+
+      {canAccessAdmin ? (
+        <AdminModal
+          isOpen={isAdminOpen}
+          onClose={() => setIsAdminOpen(false)}
+          gifts={gifts}
+          initialUploadSection={adminInitialSection}
+          adminToken={adminToken}
+          onAuthChange={setAdminToken}
+          onGiftsUpdated={setGifts}
+          onGiftsAdded={handleGiftsAdded}
+        />
+      ) : null}
 
       <GiftLightbox
         gift={lightboxGift}

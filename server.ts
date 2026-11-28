@@ -2,6 +2,7 @@ import 'dotenv/config';
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -24,8 +25,13 @@ const GIFTS_TS_PATH = path.resolve(ROOT_DIR, 'src', 'data', 'gifts.ts');
 const VIDEOS_CODE_DIR = path.resolve(ROOT_DIR, 'src', 'data', 'videos');
 const ADMIN_HASH_PATH = path.resolve(ROOT_DIR, '.favo-admin.hash.json');
 
+const IS_DEV_RUNTIME = process.env.NODE_ENV === 'development';
 const MAX_VIDEO_BYTES = 200 * 1024 * 1024;
 const MAX_CODE_EMBED_BYTES = 20 * 1024 * 1024;
+const INSTANT_PASSTHROUGH_BYTES = 10 * 1024 * 1024;
+const MAX_BATCH_FILES = 50;
+const FFMPEG_CONCURRENCY = Math.max(2, Math.min(os.cpus().length || 2, 6));
+const INSTANT_CONCURRENCY = Math.max(6, Math.min((os.cpus().length || 2) * 3, 16));
 const TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
 const PORT = Number(process.env.PORT) || 3000;
 const SESSION_SECRET =
@@ -36,7 +42,7 @@ const SESSION_SECRET =
 const SAFE_GIFT_ID_RE = /^g[a-zA-Z0-9_-]{4,40}$/;
 
 type VideoFormatMode = 'auto' | 'portrait-4-5';
-type CompressionLevel = 'ultra' | 'balanced';
+type CompressionLevel = 'instant' | 'ultra' | 'balanced';
 type StoreSection = 'gifts' | 'frames' | 'vip' | 'ribbons';
 
 interface GiftItem {
@@ -182,7 +188,29 @@ function extractBearerToken(req: Request): string | undefined {
   return header.slice('Bearer '.length).trim();
 }
 
+function isStudioDevRequest(req: Request): boolean {
+  if (!IS_DEV_RUNTIME) return false;
+  const rawForwarded = req.headers['x-forwarded-host'];
+  const forwardedHost =
+    typeof rawForwarded === 'string' ? rawForwarded.split(',')[0].trim().toLowerCase() : '';
+  const rawHost = (forwardedHost || req.headers.host || '').split(':')[0].trim().toLowerCase();
+  if (!rawHost || rawHost.startsWith('ais-pre-')) return false;
+  return rawHost === 'localhost' || rawHost === '127.0.0.1' || rawHost.startsWith('ais-dev-');
+}
+
+function requireStudioDev(req: Request, res: Response, next: NextFunction): void {
+  if (!isStudioDevRequest(req)) {
+    res.status(403).json({ error: 'لوحة الإدارة متاحة في وضع التطوير فقط.' });
+    return;
+  }
+  next();
+}
+
 function requireAdmin(req: Request, res: Response, next: NextFunction): void {
+  if (!isStudioDevRequest(req)) {
+    res.status(403).json({ error: 'لوحة الإدارة متاحة في وضع التطوير فقط.' });
+    return;
+  }
   const token = extractBearerToken(req);
   if (!verifyAuthToken(token)) {
     res.status(401).json({ error: 'يلزم تسجيل الدخول إلى لوحة الإدارة أولًا.' });
@@ -206,19 +234,27 @@ function checkLoginRateLimit(ip: string): boolean {
   return true;
 }
 
+let cachedGifts: GiftItem[] | null = null;
+
 function readGiftsCatalog(): GiftItem[] {
+  if (cachedGifts !== null) return cachedGifts;
   try {
     const raw = fs.readFileSync(GIFTS_JSON_PATH, 'utf8');
     const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return (parsed as Array<Partial<GiftItem>>).map((item) => ({
+    if (!Array.isArray(parsed)) {
+      cachedGifts = [];
+      return cachedGifts;
+    }
+    cachedGifts = (parsed as Array<Partial<GiftItem>>).map((item) => ({
       ...(item as GiftItem),
       section: normalizeSection(item.section),
       codePath: typeof item.codePath === 'string' ? item.codePath : '',
       embeddedInCode: Boolean(item.embeddedInCode),
     }));
+    return cachedGifts;
   } catch {
-    return [];
+    cachedGifts = [];
+    return cachedGifts;
   }
 }
 
@@ -296,6 +332,53 @@ ${metaLine}export const VIDEO_BASE64 = '${base64}';
   };
 }
 
+function updateVideoCodeModuleMeta(
+  safeId: string,
+  meta: {
+    name: string;
+    price: string;
+    category: string;
+    section: StoreSection;
+    createdAt: number;
+  }
+): void {
+  const targetCodePath = resolveInside(VIDEOS_CODE_DIR, `${safeId}.ts`);
+  if (!targetCodePath || !fs.existsSync(targetCodePath)) {
+    const mp4Path = resolveInside(PUBLIC_GIFTS_DIR, `${safeId}.mp4`);
+    if (mp4Path && fs.existsSync(mp4Path)) {
+      writeVideoCodeModule(safeId, mp4Path, meta);
+    }
+    return;
+  }
+
+  const metaLine = `export const GIFT_META = ${JSON.stringify({
+    name: meta.name,
+    price: meta.price,
+    category: meta.category,
+    section: normalizeSection(meta.section),
+    createdAt: meta.createdAt,
+  })};`;
+
+  const existing = fs.readFileSync(targetCodePath, 'utf8');
+  let nextContent: string;
+  if (/^export const GIFT_META = \{[^\n]+\};/m.test(existing)) {
+    nextContent = existing.replace(/^export const GIFT_META = \{[^\n]+\};/m, metaLine);
+  } else if (existing.includes('export const VIDEO_BASE64 =')) {
+    nextContent = existing.replace(
+      'export const VIDEO_BASE64 =',
+      `${metaLine}\nexport const VIDEO_BASE64 =`
+    );
+  } else {
+    const mp4Path = resolveInside(PUBLIC_GIFTS_DIR, `${safeId}.mp4`);
+    if (mp4Path && fs.existsSync(mp4Path)) {
+      writeVideoCodeModule(safeId, mp4Path, meta);
+    }
+    return;
+  }
+
+  atomicWriteFile(targetCodePath, nextContent);
+}
+
 function extractMetaFromCodeFile(codeFilePath: string): {
   name?: string;
   price?: string;
@@ -332,6 +415,8 @@ function writeGiftsCatalog(gifts: GiftItem[]): void {
     section: normalizeSection(g.section),
   }));
 
+  cachedGifts = normalizedGifts;
+
   const jsonContent = `${JSON.stringify(normalizedGifts, null, 2)}\n`;
   atomicWriteFile(GIFTS_JSON_PATH, jsonContent);
 
@@ -343,7 +428,7 @@ function writeGiftsCatalog(gifts: GiftItem[]): void {
   const loadersBlock = loaderEntries ? `{\n${loaderEntries}\n}` : `{}`;
 
   const tsContent = `export type VideoFormatMode = 'auto' | 'portrait-4-5';
-export type CompressionLevel = 'ultra' | 'balanced';
+export type CompressionLevel = 'instant' | 'ultra' | 'balanced';
 export type StoreSection = 'gifts' | 'frames' | 'vip' | 'ribbons';
 
 export interface GiftItem {
@@ -553,9 +638,10 @@ async function compressAndFormatVideo(
   inputPath: string,
   outputPath: string,
   formatMode: VideoFormatMode,
-  compressionLevel: CompressionLevel
+  compressionLevel: CompressionLevel,
+  threadsPerJob = 2
 ): Promise<void> {
-  const isUltra = compressionLevel === 'ultra';
+  const isUltra = compressionLevel === 'ultra' || compressionLevel === 'instant';
 
   const videoFilter =
     formatMode === 'portrait-4-5'
@@ -568,6 +654,8 @@ async function compressAndFormatVideo(
 
   const args = [
     '-y',
+    '-threads',
+    String(threadsPerJob),
     '-i',
     inputPath,
     '-map',
@@ -581,13 +669,13 @@ async function compressAndFormatVideo(
     '-c:v',
     'libx264',
     '-preset',
-    isUltra ? 'fast' : 'veryfast',
+    isUltra ? 'ultrafast' : 'superfast',
     '-crf',
-    isUltra ? '35' : '30',
+    isUltra ? '34' : '29',
     '-maxrate',
-    isUltra ? '250k' : '850k',
+    isUltra ? '280k' : '850k',
     '-bufsize',
-    isUltra ? '500k' : '1700k',
+    isUltra ? '560k' : '1700k',
     '-profile:v',
     'main',
     '-pix_fmt',
@@ -607,6 +695,211 @@ async function compressAndFormatVideo(
     timeout: 5 * 60 * 1000,
     maxBuffer: 10 * 1024 * 1024,
   });
+}
+
+async function runWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const workerCount = Math.max(1, Math.min(limit, items.length));
+
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const idx = cursor;
+        cursor += 1;
+        if (idx >= items.length) break;
+        results[idx] = await worker(items[idx], idx);
+      }
+    })
+  );
+
+  return results;
+}
+
+function normalizeCompressionLevel(raw: unknown): CompressionLevel {
+  if (raw === 'instant' || raw === 'balanced' || raw === 'ultra') {
+    return raw;
+  }
+  return 'instant';
+}
+
+const VALID_MP4_BRANDS = new Set([
+  'isom',
+  'iso2',
+  'iso3',
+  'iso4',
+  'iso5',
+  'iso6',
+  'mp41',
+  'mp42',
+  'avc1',
+  'M4V ',
+  'M4VH',
+  'M4VP',
+  'qt  ',
+  'MSNV',
+  'dash',
+  '3gp4',
+  '3gp5',
+  '3gp6',
+]);
+
+function isValidMp4Header(filePath: string): boolean {
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const header = Buffer.alloc(32);
+    const bytesRead = fs.readSync(fd, header, 0, 32, 0);
+    if (bytesRead < 12) return false;
+    const boxType = header.subarray(4, 8).toString('ascii');
+    if (boxType !== 'ftyp') return false;
+    const majorBrand = header.subarray(8, 12).toString('ascii');
+    return VALID_MP4_BRANDS.has(majorBrand) || /^[a-zA-Z0-9 ]{4}$/.test(majorBrand);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close error
+      }
+    }
+  }
+}
+
+function moveFileFast(src: string, dst: string): void {
+  try {
+    fs.renameSync(src, dst);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'EXDEV') {
+      fs.copyFileSync(src, dst);
+      fs.rmSync(src, { force: true });
+    } else {
+      throw err;
+    }
+  }
+}
+
+async function processUploadedGiftFile(params: {
+  uploadedFile: Express.Multer.File;
+  name: string;
+  price: string;
+  category: string;
+  section: StoreSection;
+  formatMode: VideoFormatMode;
+  compressionLevel: CompressionLevel;
+}): Promise<GiftItem> {
+  const { uploadedFile, name, price, category, section, formatMode, compressionLevel } = params;
+
+  const safeId = `g${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+  const targetFileName = `${safeId}.mp4`;
+  const targetPublicPath = resolveInside(PUBLIC_GIFTS_DIR, targetFileName);
+
+  if (!targetPublicPath) {
+    throw new Error('اسم ملف غير صالح.');
+  }
+
+  const tmpOutputPath = path.resolve(TMP_UPLOAD_DIR, `out_${targetFileName}`);
+
+  try {
+    const originalSize = uploadedFile.size;
+    const lowerOriginal = uploadedFile.originalname.toLowerCase();
+    const isMp4Input =
+      lowerOriginal.endsWith('.mp4') ||
+      uploadedFile.mimetype === 'video/mp4';
+
+    const canInstantPassthrough =
+      compressionLevel === 'instant' &&
+      isMp4Input &&
+      originalSize > 0 &&
+      originalSize <= INSTANT_PASSTHROUGH_BYTES &&
+      isValidMp4Header(uploadedFile.path);
+
+    let finalWidth = 360;
+    let finalHeight = 450;
+    let finalDuration = 0;
+
+    if (canInstantPassthrough) {
+      // Zero-spawn instant path (~1ms): direct atomic move + permanent code embedding
+      moveFileFast(uploadedFile.path, targetPublicPath);
+    } else {
+      const inputMeta = await probeVideo(uploadedFile.path);
+      finalWidth = inputMeta.width;
+      finalHeight = inputMeta.height;
+      finalDuration = inputMeta.durationSec;
+
+      await compressAndFormatVideo(
+        uploadedFile.path,
+        tmpOutputPath,
+        formatMode,
+        compressionLevel,
+        2
+      );
+      moveFileFast(tmpOutputPath, targetPublicPath);
+      if (formatMode === 'portrait-4-5') {
+        finalWidth = compressionLevel === 'balanced' ? 640 : 360;
+        finalHeight = compressionLevel === 'balanced' ? 800 : 450;
+      }
+    }
+
+    const compressedSize = fs.statSync(targetPublicPath).size;
+
+    if (fs.existsSync(DIST_DIR)) {
+      fs.mkdirSync(DIST_GIFTS_DIR, { recursive: true });
+      const targetDistPath = resolveInside(DIST_GIFTS_DIR, targetFileName);
+      if (targetDistPath) {
+        fs.copyFileSync(targetPublicPath, targetDistPath);
+      }
+    }
+
+    const createdAt = Date.now();
+    const codeResult = writeVideoCodeModule(safeId, targetPublicPath, {
+      name,
+      price,
+      category,
+      section,
+      createdAt,
+    });
+
+    const savingsPercent =
+      originalSize > 0
+        ? Math.max(0, Math.round(((originalSize - compressedSize) / originalSize) * 100))
+        : 0;
+
+    return {
+      id: safeId,
+      name,
+      price,
+      category,
+      section,
+      videoUrl: `/gifts/${targetFileName}`,
+      codePath: codeResult.codePath,
+      embeddedInCode: codeResult.embeddedInCode,
+      sha256: codeResult.sha256,
+      compressionLevel,
+      originalSize,
+      compressedSize,
+      savingsPercent,
+      width: finalWidth,
+      height: finalHeight,
+      durationSec: finalDuration,
+      formatMode,
+      createdAt,
+    };
+  } catch (err) {
+    fs.rmSync(targetPublicPath, { force: true });
+    const codeFile = resolveInside(VIDEOS_CODE_DIR, `${safeId}.ts`);
+    if (codeFile) fs.rmSync(codeFile, { force: true });
+    throw err;
+  } finally {
+    fs.rmSync(tmpOutputPath, { force: true });
+    fs.rmSync(uploadedFile.path, { force: true });
+  }
 }
 
 function buildStandaloneEmbeddedHtml(gifts: GiftItem[]): string {
@@ -662,6 +955,7 @@ input{width:100%;background:#101015;color:white;border:1px solid #3b3640;border-
 .empty{border:1px solid #594628;padding:16px;border-radius:12px;color:#e6d4ac}
 .hidden{display:none!important}
 footer{text-align:center;color:#89837a;border-top:1px solid #26221e;padding:24px;font-size:12px}
+.wa-fab{position:fixed;bottom:18px;left:18px;z-index:20;display:inline-flex;align-items:center;gap:8px;background:#25D366;color:#072612;text-decoration:none;font-weight:800;font-size:13px;padding:11px 16px;border-radius:999px;box-shadow:0 10px 28px rgba(37,211,102,.35)}
 @media(max-width:520px){.grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.media{aspect-ratio:3/4}.hero{padding:22px}.brand{font-size:18px}}
 </style>
 </head>
@@ -675,7 +969,8 @@ footer{text-align:center;color:#89837a;border-top:1px solid #26221e;padding:24px
 <section id="gallery" class="grid"></section>
 <div id="empty" class="empty hidden">لا توجد عناصر في هذا القسم حتى الآن.</div>
 </main>
-<footer>FAVO GIFTS STORE · PREMIUM COLLECTION</footer>
+<footer>FAVO GIFTS STORE · PREMIUM COLLECTION · واتساب: <a href="https://wa.me/201027633072" target="_blank" rel="noopener noreferrer" style="color:#25D366;text-decoration:none;font-weight:700" dir="ltr">01027633072</a></footer>
+<a class="wa-fab" href="https://wa.me/201027633072" target="_blank" rel="noopener noreferrer" aria-label="تواصل واتساب 01027633072">واتساب · <span dir="ltr">01027633072</span></a>
 <script>
 const EMBEDDED_GIFTS = ${safeJson};
 const LABELS = { all: 'الكل', gifts: 'الهدايا', frames: 'الإطارات', vip: 'VIP', ribbons: 'الشرائط' };
@@ -734,6 +1029,26 @@ const uploadStorage = multer.diskStorage({
   },
 });
 
+const videoFileFilter: multer.Options['fileFilter'] = (_req, file, cb) => {
+  const lowerName = file.originalname.toLowerCase();
+  const validExt =
+    lowerName.endsWith('.mp4') ||
+    lowerName.endsWith('.mov') ||
+    lowerName.endsWith('.webm') ||
+    lowerName.endsWith('.m4v');
+  const validMime =
+    file.mimetype === 'video/mp4' ||
+    file.mimetype === 'video/quicktime' ||
+    file.mimetype === 'video/webm' ||
+    file.mimetype === 'video/x-m4v' ||
+    file.mimetype === 'application/octet-stream';
+  if (validExt || validMime) {
+    cb(null, true);
+  } else {
+    cb(new Error('يرجى رفع ملف فيديو بصيغة MP4.'));
+  }
+};
+
 const upload = multer({
   storage: uploadStorage,
   limits: {
@@ -741,25 +1056,18 @@ const upload = multer({
     files: 1,
     fields: 14,
   },
-  fileFilter: (_req, file, cb) => {
-    const lowerName = file.originalname.toLowerCase();
-    const validExt =
-      lowerName.endsWith('.mp4') ||
-      lowerName.endsWith('.mov') ||
-      lowerName.endsWith('.webm') ||
-      lowerName.endsWith('.m4v');
-    const validMime =
-      file.mimetype === 'video/mp4' ||
-      file.mimetype === 'video/quicktime' ||
-      file.mimetype === 'video/webm' ||
-      file.mimetype === 'video/x-m4v' ||
-      file.mimetype === 'application/octet-stream';
-    if (validExt || validMime) {
-      cb(null, true);
-    } else {
-      cb(new Error('يرجى رفع ملف فيديو بصيغة MP4.'));
-    }
+  fileFilter: videoFileFilter,
+});
+
+const uploadBatch = multer({
+  storage: uploadStorage,
+  limits: {
+    fileSize: MAX_VIDEO_BYTES,
+    files: MAX_BATCH_FILES,
+    fields: 20,
+    fieldSize: 2 * 1024 * 1024,
   },
+  fileFilter: videoFileFilter,
 });
 
 let writeLock: Promise<void> = Promise.resolve();
@@ -792,16 +1100,28 @@ async function startServer(): Promise<void> {
     })
   );
 
-  app.get('/api/gifts', (_req, res) => {
+  app.get('/api/gifts', (req, res) => {
     const gifts = readGiftsCatalog();
-    res.json({ gifts });
+    res.json({ gifts, adminEnabled: isStudioDevRequest(req) });
   });
 
   app.get('/api/admin/status', (req, res) => {
+    const adminEnabled = isStudioDevRequest(req);
+    if (!adminEnabled) {
+      res.json({
+        adminEnabled: false,
+        configured: true,
+        needsSetup: false,
+        envManaged: false,
+        authenticated: false,
+      });
+      return;
+    }
     const configured = isAdminConfigured();
     const envManaged = getEnvPasscode().length > 0;
     const authenticated = verifyAuthToken(extractBearerToken(req));
     res.json({
+      adminEnabled: true,
       configured,
       needsSetup: !configured,
       envManaged,
@@ -809,7 +1129,7 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.post('/api/admin/setup', (req, res) => {
+  app.post('/api/admin/setup', requireStudioDev, (req, res) => {
     if (isAdminConfigured()) {
       res.status(403).json({ error: 'تم إعداد كلمة مرور الإدارة مسبقًا.' });
       return;
@@ -827,7 +1147,7 @@ async function startServer(): Promise<void> {
     res.status(201).json({ token });
   });
 
-  app.post('/api/admin/login', (req, res) => {
+  app.post('/api/admin/login', requireStudioDev, (req, res) => {
     const ip = req.ip || req.socket.remoteAddress || 'unknown';
     if (!checkLoginRateLimit(ip)) {
       res.status(429).json({ error: 'محاولات كثيرة جدًا. انتظر قليلًا ثم حاول مجددًا.' });
@@ -929,16 +1249,13 @@ async function startServer(): Promise<void> {
             : g
         );
 
-        const mp4Path = resolveInside(PUBLIC_GIFTS_DIR, `${id}.mp4`);
-        if (mp4Path && fs.existsSync(mp4Path)) {
-          writeVideoCodeModule(id, mp4Path, {
-            name: rawName,
-            price: rawPrice,
-            category: rawCategory,
-            section,
-            createdAt: target.createdAt || Date.now(),
-          });
-        }
+        updateVideoCodeModuleMeta(id, {
+          name: rawName,
+          price: rawPrice,
+          category: rawCategory,
+          section,
+          createdAt: target.createdAt || Date.now(),
+        });
 
         writeGiftsCatalog(next);
         return next;
@@ -951,6 +1268,122 @@ async function startServer(): Promise<void> {
       res.json({ gifts: updated });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'تعذر تحديث البيانات.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/gifts/bulk-rename', requireAdmin, async (req, res) => {
+    const mode = req.body?.mode === 'map' ? 'map' : 'pattern';
+
+    try {
+      if (mode === 'map') {
+        const rawUpdates = req.body?.updates;
+        if (!Array.isArray(rawUpdates) || rawUpdates.length === 0) {
+          res.status(400).json({ error: 'لا توجد تعديلات لحفظها.' });
+          return;
+        }
+
+        const renameMap = new Map<string, string>();
+        for (const entry of rawUpdates) {
+          const id = typeof entry?.id === 'string' ? entry.id.trim() : '';
+          const name = typeof entry?.name === 'string' ? entry.name.trim() : '';
+          if (!SAFE_GIFT_ID_RE.test(id)) continue;
+          if (!name || name.length > 100) {
+            res.status(400).json({ error: 'تأكد من أن كل اسم غير فارغ وبحد أقصى 100 حرف.' });
+            return;
+          }
+          renameMap.set(id, name);
+        }
+
+        if (renameMap.size === 0) {
+          res.status(400).json({ error: 'لا توجد عناصر صالحة لتعديل أسمائها.' });
+          return;
+        }
+
+        const result = await withWriteLock(async () => {
+          const current = readGiftsCatalog();
+          let updatedCount = 0;
+          const next = current.map((g) => {
+            const nextName = renameMap.get(g.id);
+            if (!nextName || nextName === g.name) return g;
+            updatedCount += 1;
+            updateVideoCodeModuleMeta(g.id, {
+              name: nextName,
+              price: g.price,
+              category: g.category,
+              section: normalizeSection(g.section),
+              createdAt: g.createdAt || Date.now(),
+            });
+            return { ...g, name: nextName };
+          });
+
+          if (updatedCount > 0) {
+            writeGiftsCatalog(next);
+          }
+          return { gifts: next, updatedCount };
+        });
+
+        res.json(result);
+        return;
+      }
+
+      // Pattern auto-naming mode
+      const baseName = typeof req.body?.baseName === 'string' ? req.body.baseName.trim() : '';
+      if (!baseName || baseName.length > 80) {
+        res.status(400).json({ error: 'اكتب الاسم الأساسي (من 1 إلى 80 حرفًا).' });
+        return;
+      }
+
+      const rawScope = typeof req.body?.scope === 'string' ? req.body.scope : 'all';
+      const scope: 'all' | StoreSection =
+        rawScope === 'all' ? 'all' : normalizeSection(rawScope);
+      const useNumbering = req.body?.useNumbering !== false;
+      const rawStart = Number(req.body?.startNumber);
+      const startNumber =
+        Number.isFinite(rawStart) && rawStart >= 1 && rawStart <= 999_999
+          ? Math.floor(rawStart)
+          : 1;
+      const rawSep = typeof req.body?.separator === 'string' ? req.body.separator : ' ';
+      const separator = rawSep.slice(0, 5);
+
+      const result = await withWriteLock(async () => {
+        const current = readGiftsCatalog();
+        let counter = startNumber;
+        let updatedCount = 0;
+
+        const next = current.map((g) => {
+          const itemSection = normalizeSection(g.section);
+          if (scope !== 'all' && itemSection !== scope) {
+            return g;
+          }
+
+          const newName = (useNumbering ? `${baseName}${separator}${counter}` : baseName).slice(
+            0,
+            100
+          );
+          counter += 1;
+
+          if (newName === g.name) return g;
+          updatedCount += 1;
+          updateVideoCodeModuleMeta(g.id, {
+            name: newName,
+            price: g.price,
+            category: g.category,
+            section: itemSection,
+            createdAt: g.createdAt || Date.now(),
+          });
+          return { ...g, name: newName };
+        });
+
+        if (updatedCount > 0) {
+          writeGiftsCatalog(next);
+        }
+        return { gifts: next, updatedCount };
+      });
+
+      res.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'تعذر إعادة تسمية الملفات.';
       res.status(500).json({ error: message });
     }
   });
@@ -1056,6 +1489,135 @@ async function startServer(): Promise<void> {
     }
   });
 
+  app.post('/api/gifts/batch', requireAdmin, (req, res) => {
+    uploadBatch.array('videos', MAX_BATCH_FILES)(req, res, async (uploadErr: unknown) => {
+      if (uploadErr) {
+        if (uploadErr instanceof multer.MulterError && uploadErr.code === 'LIMIT_FILE_SIZE') {
+          res.status(413).json({ error: 'الحد الأقصى للفيديو الواحد 200 ميجابايت.' });
+          return;
+        }
+        const message = uploadErr instanceof Error ? uploadErr.message : 'تعذر استقبال الفيديوهات.';
+        res.status(400).json({ error: message });
+        return;
+      }
+
+      const files = Array.isArray(req.files) ? (req.files as Express.Multer.File[]) : [];
+      if (files.length === 0) {
+        res.status(400).json({ error: 'اختر فيديو واحدًا على الأقل.' });
+        return;
+      }
+
+      const rawFormatMode =
+        typeof req.body?.formatMode === 'string' ? req.body.formatMode.trim() : 'portrait-4-5';
+      const formatMode: VideoFormatMode = rawFormatMode === 'auto' ? 'auto' : 'portrait-4-5';
+      const compressionLevel = normalizeCompressionLevel(req.body?.compressionLevel);
+      const fallbackSection = normalizeSection(req.body?.section);
+      const fallbackCategory =
+        typeof req.body?.category === 'string' ? req.body.category.trim().slice(0, 60) : '';
+      const fallbackPrice =
+        typeof req.body?.price === 'string' ? req.body.price.trim() : '';
+
+      let parsedMeta: Array<{
+        name?: unknown;
+        price?: unknown;
+        category?: unknown;
+        section?: unknown;
+      }> = [];
+
+      if (typeof req.body?.meta === 'string' && req.body.meta.trim()) {
+        try {
+          const parsed = JSON.parse(req.body.meta);
+          if (Array.isArray(parsed)) parsedMeta = parsed;
+        } catch {
+          // Fallback to filename metadata
+        }
+      }
+
+      const concurrency =
+        compressionLevel === 'instant' ? INSTANT_CONCURRENCY : FFMPEG_CONCURRENCY;
+
+      const outcomeList = await runWithConcurrency(files, concurrency, async (file, index) => {
+        const meta = parsedMeta[index] || {};
+        const fallbackName = file.originalname
+          .replace(/\.[^/.]+$/, '')
+          .replace(/[_-]+/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 100) || 'عنصر';
+
+        const name =
+          typeof meta.name === 'string' && meta.name.trim()
+            ? meta.name.trim().slice(0, 100)
+            : fallbackName;
+        const category =
+          typeof meta.category === 'string'
+            ? meta.category.trim().slice(0, 60)
+            : fallbackCategory;
+        const rawPrice =
+          typeof meta.price === 'string' ? meta.price.trim() : fallbackPrice;
+
+        if (rawPrice !== '') {
+          const parsedPrice = Number(rawPrice);
+          if (!Number.isFinite(parsedPrice) || parsedPrice < 0) {
+            fs.rmSync(file.path, { force: true });
+            return {
+              ok: false as const,
+              index,
+              fileName: file.originalname,
+              error: 'راجع السعر المدخل.',
+            };
+          }
+        }
+
+        const section =
+          meta.section !== undefined ? normalizeSection(meta.section) : fallbackSection;
+
+        try {
+          const gift = await processUploadedGiftFile({
+            uploadedFile: file,
+            name,
+            price: rawPrice,
+            category,
+            section,
+            formatMode,
+            compressionLevel,
+          });
+          return { ok: true as const, index, gift };
+        } catch (err) {
+          const message = err instanceof Error ? err.message : 'تعذر معالجة الفيديو.';
+          return { ok: false as const, index, fileName: file.originalname, error: message };
+        }
+      });
+
+      const added: GiftItem[] = [];
+      const failed: Array<{ index: number; fileName: string; error: string }> = [];
+
+      for (const item of outcomeList) {
+        if (item.ok) {
+          added.push(item.gift);
+        } else {
+          failed.push({ index: item.index, fileName: item.fileName, error: item.error });
+        }
+      }
+
+      let totalCount = readGiftsCatalog().length;
+      if (added.length > 0) {
+        totalCount = await withWriteLock(async () => {
+          const current = readGiftsCatalog();
+          const next = [...added.slice().reverse(), ...current];
+          writeGiftsCatalog(next);
+          return next.length;
+        });
+      }
+
+      res.status(201).json({
+        added,
+        failed,
+        totalCount,
+      });
+    });
+  });
+
   app.post('/api/gifts', requireAdmin, (req, res) => {
     upload.single('video')(req, res, async (uploadErr: unknown) => {
       if (uploadErr) {
@@ -1074,131 +1636,59 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      const safeId = `g${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-      const targetFileName = `${safeId}.mp4`;
-      const targetPublicPath = resolveInside(PUBLIC_GIFTS_DIR, targetFileName);
+      const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+      const rawCategory = typeof req.body?.category === 'string' ? req.body.category.trim() : '';
+      const rawPrice = typeof req.body?.price === 'string' ? req.body.price.trim() : '';
+      const section = normalizeSection(req.body?.section);
+      const rawFormatMode =
+        typeof req.body?.formatMode === 'string' ? req.body.formatMode.trim() : 'portrait-4-5';
+      const formatMode: VideoFormatMode = rawFormatMode === 'auto' ? 'auto' : 'portrait-4-5';
+      const compressionLevel = normalizeCompressionLevel(req.body?.compressionLevel);
 
-      if (!targetPublicPath) {
+      if (!rawName || rawName.length > 100) {
         fs.rmSync(uploadedFile.path, { force: true });
-        res.status(400).json({ error: 'اسم ملف غير صالح.' });
+        res.status(400).json({ error: 'اكتب الاسم (بحد أقصى 100 حرف).' });
         return;
       }
 
+      if (rawCategory.length > 60) {
+        fs.rmSync(uploadedFile.path, { force: true });
+        res.status(400).json({ error: 'التصنيف طويل جدًا (الحد الأقصى 60 حرفًا).' });
+        return;
+      }
+
+      if (rawPrice !== '') {
+        const parsedPrice = Number(rawPrice);
+        if (!Number.isFinite(parsedPrice) || parsedPrice < 0) {
+          fs.rmSync(uploadedFile.path, { force: true });
+          res.status(400).json({ error: 'راجع السعر المدخل.' });
+          return;
+        }
+      }
+
       try {
-        const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
-        const rawCategory = typeof req.body?.category === 'string' ? req.body.category.trim() : '';
-        const rawPrice = typeof req.body?.price === 'string' ? req.body.price.trim() : '';
-        const section = normalizeSection(req.body?.section);
-        const rawFormatMode =
-          typeof req.body?.formatMode === 'string' ? req.body.formatMode.trim() : 'portrait-4-5';
-        const rawCompression =
-          typeof req.body?.compressionLevel === 'string'
-            ? req.body.compressionLevel.trim()
-            : 'ultra';
+        const record = await processUploadedGiftFile({
+          uploadedFile,
+          name: rawName,
+          price: rawPrice,
+          category: rawCategory,
+          section,
+          formatMode,
+          compressionLevel,
+        });
 
-        const formatMode: VideoFormatMode = rawFormatMode === 'auto' ? 'auto' : 'portrait-4-5';
-        const compressionLevel: CompressionLevel =
-          rawCompression === 'balanced' ? 'balanced' : 'ultra';
+        const updatedGifts = await withWriteLock(async () => {
+          const current = readGiftsCatalog();
+          const next = [record, ...current];
+          writeGiftsCatalog(next);
+          return next;
+        });
 
-        if (!rawName || rawName.length > 100) {
-          res.status(400).json({ error: 'اكتب الاسم (بحد أقصى 100 حرف).' });
-          return;
-        }
-
-        if (rawCategory.length > 60) {
-          res.status(400).json({ error: 'التصنيف طويل جدًا (الحد الأقصى 60 حرفًا).' });
-          return;
-        }
-
-        if (rawPrice !== '') {
-          const parsedPrice = Number(rawPrice);
-          if (!Number.isFinite(parsedPrice) || parsedPrice < 0) {
-            res.status(400).json({ error: 'راجع السعر المدخل.' });
-            return;
-          }
-        }
-
-        await probeVideo(uploadedFile.path);
-
-        const originalSize = uploadedFile.size;
-        const tmpOutputPath = path.resolve(TMP_UPLOAD_DIR, `out_${targetFileName}`);
-
-        try {
-          await compressAndFormatVideo(
-            uploadedFile.path,
-            tmpOutputPath,
-            formatMode,
-            compressionLevel
-          );
-          const outputMeta = await probeVideo(tmpOutputPath);
-          const compressedStats = fs.statSync(tmpOutputPath);
-          const compressedSize = compressedStats.size;
-
-          fs.renameSync(tmpOutputPath, targetPublicPath);
-
-          if (fs.existsSync(DIST_DIR)) {
-            fs.mkdirSync(DIST_GIFTS_DIR, { recursive: true });
-            const targetDistPath = resolveInside(DIST_GIFTS_DIR, targetFileName);
-            if (targetDistPath) {
-              fs.copyFileSync(targetPublicPath, targetDistPath);
-            }
-          }
-
-          const createdAt = Date.now();
-          const codeResult = writeVideoCodeModule(safeId, targetPublicPath, {
-            name: rawName,
-            price: rawPrice,
-            category: rawCategory,
-            section,
-            createdAt,
-          });
-
-          const savingsPercent =
-            originalSize > 0
-              ? Math.max(0, Math.round(((originalSize - compressedSize) / originalSize) * 100))
-              : 0;
-
-          const record: GiftItem = {
-            id: safeId,
-            name: rawName,
-            price: rawPrice,
-            category: rawCategory,
-            section,
-            videoUrl: `/gifts/${targetFileName}`,
-            codePath: codeResult.codePath,
-            embeddedInCode: codeResult.embeddedInCode,
-            sha256: codeResult.sha256,
-            compressionLevel,
-            originalSize,
-            compressedSize,
-            savingsPercent,
-            width: outputMeta.width,
-            height: outputMeta.height,
-            durationSec: outputMeta.durationSec,
-            formatMode,
-            createdAt,
-          };
-
-          const updatedGifts = await withWriteLock(async () => {
-            const current = readGiftsCatalog();
-            const next = [record, ...current];
-            writeGiftsCatalog(next);
-            return next;
-          });
-
-          res.status(201).json({ gift: record, gifts: updatedGifts });
-        } finally {
-          fs.rmSync(tmpOutputPath, { force: true });
-        }
+        res.status(201).json({ gift: record, gifts: updatedGifts });
       } catch (err) {
-        fs.rmSync(targetPublicPath, { force: true });
-        const codeFile = resolveInside(VIDEOS_CODE_DIR, `${safeId}.ts`);
-        if (codeFile) fs.rmSync(codeFile, { force: true });
         const message =
           err instanceof Error ? err.message : 'تعذر ضغط أو حفظ الفيديو داخل الكود.';
         res.status(400).json({ error: message });
-      } finally {
-        fs.rmSync(uploadedFile.path, { force: true });
       }
     });
   });
@@ -1249,7 +1739,7 @@ async function startServer(): Promise<void> {
     }
   });
 
-  const isProd = process.env.NODE_ENV === 'production';
+  const isProd = !IS_DEV_RUNTIME;
 
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');

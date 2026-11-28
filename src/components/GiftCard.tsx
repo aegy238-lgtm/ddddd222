@@ -1,5 +1,5 @@
-import { memo, useEffect, useState } from 'react';
-import { Maximize2 } from 'lucide-react';
+import { memo, useEffect, useRef, useState } from 'react';
+import { Maximize2, Play } from 'lucide-react';
 import { VIDEO_CODE_LOADERS, type GiftItem } from '../data/gifts';
 import { normalizeSection, STORE_SECTION_MAP } from '../data/sections';
 
@@ -19,6 +19,8 @@ function base64ToBlobUrl(base64: string, mime: string): string {
 }
 
 export const GiftCard = memo(function GiftCard({ gift, onExpand }: GiftCardProps) {
+  const cardRef = useRef<HTMLElement | null>(null);
+  const [isNearViewport, setIsNearViewport] = useState(false);
   const [videoSrc, setVideoSrc] = useState<string>(gift.videoUrl);
   const [triedCodeFallback, setTriedCodeFallback] = useState(false);
 
@@ -26,6 +28,28 @@ export const GiftCard = memo(function GiftCard({ gift, onExpand }: GiftCardProps
     setVideoSrc(gift.videoUrl);
     setTriedCodeFallback(false);
   }, [gift.id, gift.videoUrl]);
+
+  useEffect(() => {
+    const node = cardRef.current;
+    if (!node || typeof IntersectionObserver === 'undefined') {
+      setIsNearViewport(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            setIsNearViewport(true);
+            observer.disconnect();
+            break;
+          }
+        }
+      },
+      { rootMargin: '320px 0px' }
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -56,9 +80,12 @@ export const GiftCard = memo(function GiftCard({ gift, onExpand }: GiftCardProps
   const formattedPrice = hasPrice ? `$${Number(gift.price).toFixed(2)}` : null;
 
   return (
-    <article className="catalog-card group rounded-2xl overflow-hidden flex flex-col hover:-translate-y-0.5">
+    <article
+      ref={cardRef}
+      className="catalog-card group rounded-2xl overflow-hidden flex flex-col hover:-translate-y-0.5"
+    >
       <div className="relative aspect-[3/4] sm:aspect-[4/5] bg-[#050507] w-full overflow-hidden">
-        {videoSrc ? (
+        {isNearViewport && videoSrc ? (
           <video
             controls
             playsInline
@@ -67,7 +94,16 @@ export const GiftCard = memo(function GiftCard({ gift, onExpand }: GiftCardProps
             onError={handleVideoError}
             className="w-full h-full object-contain"
           />
-        ) : null}
+        ) : (
+          <button
+            type="button"
+            onClick={() => setIsNearViewport(true)}
+            aria-label={`تشغيل ${gift.name}`}
+            className="w-full h-full flex items-center justify-center bg-[#07070b] text-[#d8b56b]/70 hover:text-[#f3d99a] cursor-pointer"
+          >
+            <Play className="w-8 h-8" />
+          </button>
+        )}
 
         {onExpand ? (
           <button

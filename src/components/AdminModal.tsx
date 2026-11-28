@@ -8,7 +8,9 @@ import {
   LogOut,
   Minimize2,
   Pencil,
+  Save,
   Square,
+  Tag,
   Trash2,
   Upload,
   X,
@@ -16,6 +18,7 @@ import {
 import type { CompressionLevel, GiftItem, StoreSection, VideoFormatMode } from '../data/gifts';
 import { normalizeSection, STORE_SECTION_MAP, STORE_SECTIONS } from '../data/sections';
 import {
+  bulkRenameGifts,
   downloadStandaloneHtml,
   fetchAdminStatus,
   fetchGiftCodePreview,
@@ -24,7 +27,7 @@ import {
   removeGift,
   setupAdminPasscode,
   updateGiftMetadata,
-  uploadAndEmbedGift,
+  uploadAndEmbedGiftBatch,
   type AdminStatus,
   type GiftCodePreview,
 } from '../lib/api';
@@ -37,6 +40,7 @@ interface AdminModalProps {
   adminToken: string | null;
   onAuthChange: (token: string | null) => void;
   onGiftsUpdated: (gifts: GiftItem[]) => void;
+  onGiftsAdded: (added: GiftItem[]) => void;
 }
 
 interface QueueEntry {
@@ -89,6 +93,7 @@ export function AdminModal({
   adminToken,
   onAuthChange,
   onGiftsUpdated,
+  onGiftsAdded,
 }: AdminModalProps) {
   const [adminStatus, setAdminStatus] = useState<AdminStatus | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(false);
@@ -100,13 +105,21 @@ export function AdminModal({
   const [defaultCategory, setDefaultCategory] = useState('');
   const [defaultPrice, setDefaultPrice] = useState('');
   const [formatMode, setFormatMode] = useState<VideoFormatMode>('portrait-4-5');
-  const [compressionLevel, setCompressionLevel] = useState<CompressionLevel>('ultra');
+  const [compressionLevel, setCompressionLevel] = useState<CompressionLevel>('instant');
   const [queue, setQueue] = useState<QueueEntry[]>([]);
+  const [visibleQueueLimit, setVisibleQueueLimit] = useState(40);
   const [isDragging, setIsDragging] = useState(false);
   const [isProcessingBatch, setIsProcessingBatch] = useState(false);
+  const [batchProgress, setBatchProgress] = useState<{
+    total: number;
+    completed: number;
+    failed: number;
+    startedAt: number;
+  } | null>(null);
   const [status, setStatus] = useState('');
 
   const [adminSectionFilter, setAdminSectionFilter] = useState<'all' | StoreSection>('all');
+  const [visiblePublishedLimit, setVisiblePublishedLimit] = useState(30);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [codePreviewId, setCodePreviewId] = useState<string | null>(null);
@@ -121,8 +134,21 @@ export function AdminModal({
   const [editSection, setEditSection] = useState<StoreSection>('gifts');
   const [isSavingEdit, setIsSavingEdit] = useState(false);
 
+  // Queue & Published Bulk Rename state
+  const [queueBaseName, setQueueBaseName] = useState('');
+  const [queueUseNumbering, setQueueUseNumbering] = useState(true);
+  const [isBulkRenameOpen, setIsBulkRenameOpen] = useState(false);
+  const [bulkRenameTab, setBulkRenameTab] = useState<'pattern' | 'quick'>('quick');
+  const [bulkBaseName, setBulkBaseName] = useState('');
+  const [bulkScope, setBulkScope] = useState<'all' | StoreSection>('all');
+  const [bulkUseNumbering, setBulkUseNumbering] = useState(true);
+  const [bulkStartNumber, setBulkStartNumber] = useState('1');
+  const [quickDraftNames, setQuickDraftNames] = useState<Record<string, string>>({});
+  const [isBulkRenaming, setIsBulkRenaming] = useState(false);
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const cancelBatchRef = useRef(false);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     if (isOpen) {
@@ -200,10 +226,113 @@ export function AdminModal({
     [queue]
   );
 
+  const quickChangedCount = useMemo(() => {
+    let count = 0;
+    for (const g of gifts) {
+      const draft = quickDraftNames[g.id];
+      if (draft !== undefined && draft.trim() !== '' && draft.trim() !== g.name) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [gifts, quickDraftNames]);
+
+  const bulkPatternTargetCount = useMemo(() => {
+    if (bulkScope === 'all') return gifts.length;
+    return gifts.filter((g) => normalizeSection(g.section) === bulkScope).length;
+  }, [gifts, bulkScope]);
+
   if (!isOpen) return null;
 
   const isAuthenticated = Boolean(adminToken && adminStatus?.authenticated);
-  const isBusy = isProcessingBatch || isRecompressing;
+  const isBusy = isProcessingBatch || isRecompressing || isBulkRenaming;
+
+  const applyQueueBaseName = () => {
+    const trimmed = queueBaseName.trim();
+    if (!trimmed) return;
+    let counter = 1;
+    setQueue((prev) =>
+      prev.map((item) => {
+        if (item.state === 'done') return item;
+        const nextName = (queueUseNumbering ? `${trimmed} ${counter}` : trimmed).slice(0, 100);
+        counter += 1;
+        return { ...item, name: nextName };
+      })
+    );
+    setStatus(
+      queueUseNumbering
+        ? `تم تعيين الاسم «${trimmed} 1..${counter - 1}» لعناصر قائمة الرفع.`
+        : `تم تعيين الاسم «${trimmed}» لعناصر قائمة الرفع.`
+    );
+  };
+
+  const handleApplyPatternRename = async () => {
+    if (!adminToken) return;
+    const trimmed = bulkBaseName.trim();
+    if (!trimmed) {
+      setStatus('اكتب الاسم الأساسي أولًا.');
+      return;
+    }
+    const startNum = Math.max(1, Math.floor(Number(bulkStartNumber) || 1));
+    setIsBulkRenaming(true);
+    try {
+      const res = await bulkRenameGifts(
+        {
+          mode: 'pattern',
+          baseName: trimmed,
+          scope: bulkScope,
+          useNumbering: bulkUseNumbering,
+          startNumber: startNum,
+          separator: ' ',
+        },
+        adminToken
+      );
+      onGiftsUpdated(res.gifts);
+      setQuickDraftNames({});
+      setStatus(
+        res.updatedCount > 0
+          ? `تم تعيين الأسماء وتحديث ${res.updatedCount.toLocaleString()} ملف وحفظها داخل الكود.`
+          : 'الأسماء مطابقة بالفعل ولم يتم تغيير أي ملف.'
+      );
+    } catch (err) {
+      setStatus(err instanceof Error ? err.message : 'تعذر إعادة تسمية الملفات.');
+    } finally {
+      setIsBulkRenaming(false);
+    }
+  };
+
+  const handleSaveQuickNames = async () => {
+    if (!adminToken) return;
+    const updates: Array<{ id: string; name: string }> = [];
+    for (const g of gifts) {
+      const draft = quickDraftNames[g.id];
+      if (draft === undefined) continue;
+      const trimmed = draft.trim();
+      if (!trimmed) {
+        setStatus(`لا يمكن ترك اسم الملف «${g.name}» فارغًا.`);
+        return;
+      }
+      if (trimmed !== g.name) {
+        updates.push({ id: g.id, name: trimmed });
+      }
+    }
+    if (updates.length === 0) {
+      setStatus('لم تقم بتعديل أي اسم بعد.');
+      return;
+    }
+
+    setIsBulkRenaming(true);
+    try {
+      const res = await bulkRenameGifts({ mode: 'map', updates }, adminToken);
+      onGiftsUpdated(res.gifts);
+      setQuickDraftNames({});
+      setStatus(`تم حفظ الأسماء الجديدة لـ ${res.updatedCount.toLocaleString()} ملف داخل الكود.`);
+    } catch (err) {
+      setStatus(err instanceof Error ? err.message : 'تعذر حفظ الأسماء.');
+    } finally {
+      setIsBulkRenaming(false);
+    }
+  };
 
   const handleBatchSectionChange = (nextSection: StoreSection) => {
     setUploadSection(nextSection);
@@ -266,6 +395,7 @@ export function AdminModal({
         : await loginAdminPasscode(trimmed);
       onAuthChange(token);
       setAdminStatus({
+        adminEnabled: true,
         configured: true,
         needsSetup: false,
         envManaged: adminStatus?.envManaged ?? false,
@@ -294,104 +424,243 @@ export function AdminModal({
 
     setIsProcessingBatch(true);
     cancelBatchRef.current = false;
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    const startedAt = Date.now();
+    setBatchProgress({
+      total: targets.length,
+      completed: 0,
+      failed: 0,
+      startedAt,
+    });
+
+    // Pack files into proxy-safe micro-batches (max 8 files or 8 MB per HTTP request)
+    // so Cloud Run / proxies never buffer-stall or hit request size limits,
+    // and progress updates smoothly every second.
+    const MAX_FILES_PER_CHUNK = 8;
+    const MAX_BYTES_PER_CHUNK = 8 * 1024 * 1024;
+    const chunks: QueueEntry[][] = [];
+    let currentChunk: QueueEntry[] = [];
+    let currentChunkBytes = 0;
+
+    for (const item of targets) {
+      if (
+        currentChunk.length >= MAX_FILES_PER_CHUNK ||
+        (currentChunk.length > 0 && currentChunkBytes + item.file.size > MAX_BYTES_PER_CHUNK)
+      ) {
+        chunks.push(currentChunk);
+        currentChunk = [];
+        currentChunkBytes = 0;
+      }
+      currentChunk.push(item);
+      currentChunkBytes += item.file.size;
+    }
+    if (currentChunk.length > 0) {
+      chunks.push(currentChunk);
+    }
 
     let succeeded = 0;
     let failed = 0;
     let totalBefore = 0;
     let totalAfter = 0;
+    let chunkCursor = 0;
+    const CONCURRENT_CHUNKS = Math.min(2, chunks.length);
+    const chunkProgressMap = new Map<number, number>();
 
-    for (let index = 0; index < targets.length; index += 1) {
-      if (cancelBatchRef.current) {
-        setStatus(`تم إيقاف الدفعة بعد دمج ${succeeded} فيديو داخل الكود.`);
-        break;
+    setStatus(
+      `جارٍ الرفع السريع لـ ${targets.length.toLocaleString()} فيديو (${chunks.length} دفعة سريعة)...`
+    );
+
+    const updateLiveOverallProgress = () => {
+      let inFlightEquivalent = 0;
+      for (const [idx, pct] of chunkProgressMap.entries()) {
+        inFlightEquivalent += (chunks[idx].length * pct) / 100;
       }
-
-      const item = targets[index];
-      const finalName = item.name.trim() || cleanNameFromFile(item.file.name);
-      const finalCategory = item.category.trim() || defaultCategory.trim();
-      const finalPrice = item.price.trim() !== '' ? item.price.trim() : defaultPrice.trim();
-      const finalSection = item.section || uploadSection;
-
-      setQueue((prev) =>
-        prev.map((q) =>
-          q.uid === item.uid ? { ...q, state: 'uploading', progress: 0, error: undefined } : q
-        )
+      const effectiveDone = Math.min(
+        targets.length,
+        Math.max(succeeded + failed, Math.floor(succeeded + failed + inFlightEquivalent * 0.85))
       );
-      setStatus(
-        `معالجة ${index + 1} من ${targets.length}: «${finalName}» في قسم ${STORE_SECTION_MAP[finalSection].label}...`
-      );
+      setBatchProgress({
+        total: targets.length,
+        completed: effectiveDone,
+        failed,
+        startedAt,
+      });
+    };
 
-      try {
-        const result = await uploadAndEmbedGift(
-          {
-            name: finalName,
-            price: finalPrice,
-            category: finalCategory,
-            section: finalSection,
-            formatMode,
-            compressionLevel,
-            file: item.file,
-          },
-          adminToken,
-          (percent, phase) => {
-            setQueue((prev) =>
-              prev.map((q) =>
-                q.uid === item.uid
-                  ? {
-                      ...q,
-                      state: phase === 'processing' ? 'processing' : 'uploading',
-                      progress: percent,
-                    }
-                  : q
-              )
-            );
-          }
-        );
+    const runChunkWorker = async () => {
+      while (true) {
+        if (cancelBatchRef.current) break;
+        const myIndex = chunkCursor;
+        chunkCursor += 1;
+        if (myIndex >= chunks.length) break;
 
-        succeeded += 1;
-        totalBefore += result.gift.originalSize;
-        totalAfter += result.gift.compressedSize;
-        onGiftsUpdated(result.gifts);
+        const chunk = chunks[myIndex];
+        const chunkUidSet = new Set(chunk.map((c) => c.uid));
+        chunkProgressMap.set(myIndex, 2);
 
         setQueue((prev) =>
           prev.map((q) =>
-            q.uid === item.uid
-              ? {
-                  ...q,
-                  state: 'done',
-                  progress: 100,
-                  resultSize: result.gift.compressedSize,
-                  savingsPercent: result.gift.savingsPercent,
-                  codePath: result.gift.codePath,
-                }
+            chunkUidSet.has(q.uid)
+              ? { ...q, state: 'uploading', progress: 2, error: undefined }
               : q
           )
         );
-      } catch (err) {
-        failed += 1;
-        const message = err instanceof Error ? err.message : 'فشل ضغط الفيديو.';
-        setQueue((prev) =>
-          prev.map((q) =>
-            q.uid === item.uid ? { ...q, state: 'error', error: message } : q
-          )
-        );
-      }
-    }
 
-    if (!cancelBatchRef.current) {
+        const batchItems = chunk.map((item) => ({
+          name: item.name.trim() || cleanNameFromFile(item.file.name),
+          price: item.price.trim() !== '' ? item.price.trim() : defaultPrice.trim(),
+          category: item.category.trim() || defaultCategory.trim(),
+          section: item.section || uploadSection,
+          file: item.file,
+        }));
+
+        try {
+          const result = await uploadAndEmbedGiftBatch(
+            batchItems,
+            {
+              section: uploadSection,
+              category: defaultCategory.trim(),
+              price: defaultPrice.trim(),
+              formatMode,
+              compressionLevel,
+            },
+            adminToken,
+            (percent, phase) => {
+              chunkProgressMap.set(myIndex, percent);
+              updateLiveOverallProgress();
+              setQueue((prev) =>
+                prev.map((q) =>
+                  chunkUidSet.has(q.uid) && q.state !== 'done'
+                    ? {
+                        ...q,
+                        state: phase === 'processing' ? 'processing' : 'uploading',
+                        progress: percent,
+                      }
+                    : q
+                )
+              );
+            },
+            controller.signal
+          );
+
+          chunkProgressMap.delete(myIndex);
+
+          const failedByIndex = new Map<number, string>();
+          for (const f of result.failed) {
+            failedByIndex.set(f.index, f.error);
+          }
+
+          let addedPointer = 0;
+          const resultByUid = new Map<
+            string,
+            { ok: true; size: number; savings: number; codePath: string } | { ok: false; error: string }
+          >();
+
+          for (let i = 0; i < chunk.length; i += 1) {
+            const entry = chunk[i];
+            if (failedByIndex.has(i)) {
+              failed += 1;
+              resultByUid.set(entry.uid, {
+                ok: false,
+                error: failedByIndex.get(i) || 'تعذر معالجة الفيديو.',
+              });
+            } else {
+              const gift = result.added[addedPointer];
+              addedPointer += 1;
+              if (gift) {
+                succeeded += 1;
+                totalBefore += gift.originalSize;
+                totalAfter += gift.compressedSize;
+                resultByUid.set(entry.uid, {
+                  ok: true,
+                  size: gift.compressedSize,
+                  savings: gift.savingsPercent,
+                  codePath: gift.codePath,
+                });
+              } else {
+                failed += 1;
+                resultByUid.set(entry.uid, { ok: false, error: 'تعذر حفظ الفيديو.' });
+              }
+            }
+          }
+
+          if (result.added.length > 0) {
+            onGiftsAdded(result.added);
+          }
+
+          setQueue((prev) =>
+            prev.map((q) => {
+              const res = resultByUid.get(q.uid);
+              if (!res) return q;
+              if (res.ok) {
+                return {
+                  ...q,
+                  state: 'done',
+                  progress: 100,
+                  resultSize: res.size,
+                  savingsPercent: res.savings,
+                  codePath: res.codePath,
+                };
+              }
+              return { ...q, state: 'error', error: res.error };
+            })
+          );
+
+          setBatchProgress({
+            total: targets.length,
+            completed: succeeded + failed,
+            failed,
+            startedAt,
+          });
+
+          const elapsedSec = Math.max(0.2, (Date.now() - startedAt) / 1000);
+          const rate = (succeeded / elapsedSec).toFixed(1);
+          setStatus(
+            `تم دمج ${succeeded.toLocaleString()} من ${targets.length.toLocaleString()} فيديو (${rate} فيديو/ثانية)...`
+          );
+        } catch (err) {
+          chunkProgressMap.delete(myIndex);
+          if (cancelBatchRef.current) break;
+          const message = err instanceof Error ? err.message : 'فشل رفع الدفعة.';
+          failed += chunk.length;
+          setQueue((prev) =>
+            prev.map((q) =>
+              chunkUidSet.has(q.uid) ? { ...q, state: 'error', error: message } : q
+            )
+          );
+          setBatchProgress({
+            total: targets.length,
+            completed: succeeded + failed,
+            failed,
+            startedAt,
+          });
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: CONCURRENT_CHUNKS }, () => runChunkWorker()));
+
+    abortControllerRef.current = null;
+
+    if (cancelBatchRef.current) {
+      setStatus(`تم إيقاف الدفعة بعد دمج ${succeeded.toLocaleString()} فيديو داخل الكود.`);
+    } else {
+      const elapsedSec = Math.max(0.1, (Date.now() - startedAt) / 1000);
       const savedPct =
-        totalBefore > 0 ? Math.max(0, Math.round(((totalBefore - totalAfter) / totalBefore) * 100)) : 0;
+        totalBefore > 0
+          ? Math.max(0, Math.round(((totalBefore - totalAfter) / totalBefore) * 100))
+          : 0;
       if (failed === 0) {
         setStatus(
-          `تم ضغط وتشفير ودمج ${succeeded} فيديو داخل الكود بنجاح · الحجم الإجمالي انخفض من ${formatFileSize(
-            totalBefore
-          )} إلى ${formatFileSize(totalAfter)} (-${savedPct}%).`
+          `تم دمج ${succeeded.toLocaleString()} فيديو داخل الكود في ${elapsedSec.toFixed(1)} ثانية · الحجم ${formatFileSize(
+            totalAfter
+          )}${savedPct > 0 ? ` (-${savedPct}%)` : ''}.`
         );
       } else {
         setStatus(
-          `تم دمج ${succeeded} فيديو بنجاح وتعذر ${failed} فيديو · الحجم النهائي للمدمج ${formatFileSize(
-            totalAfter
-          )}.`
+          `تم دمج ${succeeded.toLocaleString()} فيديو بنجاح وتعذر ${failed.toLocaleString()} فيديو في ${elapsedSec.toFixed(1)} ثانية.`
         );
       }
     }
@@ -664,32 +933,44 @@ export function AdminModal({
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <span className="block text-[13px] text-[#d1c3a7] mb-1.5 font-semibold">
-                      قوة الضغط وتقليل الحجم
+                      سرعة الرفع والضغط
                     </span>
-                    <div className="grid grid-cols-2 gap-1.5">
+                    <div className="grid grid-cols-3 gap-1.5">
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => setCompressionLevel('instant')}
+                        className={`px-2 py-2 rounded-[10px] text-[11px] font-bold border transition-colors cursor-pointer ${
+                          compressionLevel === 'instant'
+                            ? 'bg-[#2b2214] border-[#947541] text-[#f3d99a]'
+                            : 'bg-[#0d0d12] border-white/15 text-[#a49d94] hover:text-white'
+                        }`}
+                      >
+                        توربو فوري
+                      </button>
                       <button
                         type="button"
                         disabled={isBusy}
                         onClick={() => setCompressionLevel('ultra')}
-                        className={`px-2.5 py-2 rounded-[10px] text-xs font-bold border transition-colors cursor-pointer ${
+                        className={`px-2 py-2 rounded-[10px] text-[11px] font-bold border transition-colors cursor-pointer ${
                           compressionLevel === 'ultra'
                             ? 'bg-[#2b2214] border-[#947541] text-[#f3d99a]'
                             : 'bg-[#0d0d12] border-white/15 text-[#a49d94] hover:text-white'
                         }`}
                       >
-                        ضغط فائق (لا يُذكر)
+                        ضغط فائق
                       </button>
                       <button
                         type="button"
                         disabled={isBusy}
                         onClick={() => setCompressionLevel('balanced')}
-                        className={`px-2.5 py-2 rounded-[10px] text-xs font-bold border transition-colors cursor-pointer ${
+                        className={`px-2 py-2 rounded-[10px] text-[11px] font-bold border transition-colors cursor-pointer ${
                           compressionLevel === 'balanced'
                             ? 'bg-[#2b2214] border-[#947541] text-[#f3d99a]'
                             : 'bg-[#0d0d12] border-white/15 text-[#a49d94] hover:text-white'
                         }`}
                       >
-                        متوازن (جودة أعلى)
+                        جودة أعلى
                       </button>
                     </div>
                   </div>
@@ -800,8 +1081,38 @@ export function AdminModal({
                       ) : null}
                     </div>
 
+                    {!isProcessingBatch && pendingCount > 0 ? (
+                      <div className="flex flex-wrap items-center gap-2 p-2 rounded-lg bg-[#14131a] border border-white/10">
+                        <input
+                          type="text"
+                          maxLength={80}
+                          value={queueBaseName}
+                          onChange={(e) => setQueueBaseName(e.target.value)}
+                          placeholder="تسمية القائمة كلها (مثال: إطار ذهبي)"
+                          className="flex-1 min-w-[160px] bg-[#0d0d12] text-white placeholder:text-[#746e66] border border-white/15 focus:border-[#d8b56b] focus:outline-none rounded-md px-2.5 py-1.5 text-xs"
+                        />
+                        <label className="inline-flex items-center gap-1.5 text-[11px] text-[#d1c8ba] cursor-pointer select-none whitespace-nowrap">
+                          <input
+                            type="checkbox"
+                            checked={queueUseNumbering}
+                            onChange={(e) => setQueueUseNumbering(e.target.checked)}
+                            className="accent-[#d8b56b]"
+                          />
+                          <span>ترقيم (1، 2..)</span>
+                        </label>
+                        <button
+                          type="button"
+                          disabled={!queueBaseName.trim()}
+                          onClick={applyQueueBaseName}
+                          className="px-2.5 py-1.5 rounded-md bg-[#2b2214] hover:bg-[#3a2e1b] border border-[#947541] text-[#f3d99a] text-xs font-bold cursor-pointer whitespace-nowrap disabled:opacity-45"
+                        >
+                          تطبيق على القائمة
+                        </button>
+                      </div>
+                    ) : null}
+
                     <div className="flex flex-col gap-2 max-h-56 overflow-y-auto pl-1">
-                      {queue.map((item) => (
+                      {queue.slice(0, visibleQueueLimit).map((item) => (
                         <div
                           key={item.uid}
                           className="p-2.5 rounded-lg bg-[#16151c] border border-white/10 flex flex-col gap-2"
@@ -882,11 +1193,11 @@ export function AdminModal({
                               ) : item.state === 'uploading' ? (
                                 <span className="text-[#f3d99a]">جارٍ الرفع {item.progress}%</span>
                               ) : item.state === 'processing' ? (
-                                <span className="text-[#f3d99a]">جارٍ الضغط والتشفير بالكود...</span>
+                                <span className="text-[#f3d99a]">جارٍ المعالجة والدمج...</span>
                               ) : item.state === 'error' ? (
                                 <span className="text-[#fca5a5]">{item.error || 'خطأ'}</span>
                               ) : (
-                                <span>{formatFileSize(item.file.size)} · في الانتظار</span>
+                                <span>{formatFileSize(item.file.size)} · جاهز</span>
                               )}
                             </span>
                           </div>
@@ -903,6 +1214,44 @@ export function AdminModal({
                           ) : null}
                         </div>
                       ))}
+
+                      {queue.length > visibleQueueLimit ? (
+                        <button
+                          type="button"
+                          onClick={() => setVisibleQueueLimit((prev) => prev + 40)}
+                          className="w-full py-2 rounded-lg border border-white/15 bg-[#16151c] hover:bg-[#22202b] text-xs font-bold text-[#f3d99a] cursor-pointer"
+                        >
+                          عرض 40 إضافية (المتبقي {(queue.length - visibleQueueLimit).toLocaleString()} في القائمة)
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                ) : null}
+
+                {batchProgress && isProcessingBatch ? (
+                  <div className="flex flex-col gap-1.5">
+                    <div className="flex items-center justify-between text-xs text-[#f3d99a] tabular-nums">
+                      <span>
+                        التقدم الإجمالي: {batchProgress.completed.toLocaleString()} / {batchProgress.total.toLocaleString()}
+                      </span>
+                      <span>
+                        {Math.min(
+                          100,
+                          Math.round((batchProgress.completed / Math.max(1, batchProgress.total)) * 100)
+                        )}
+                        %
+                      </span>
+                    </div>
+                    <div className="w-full h-2 rounded-full bg-[#0d0d12] border border-white/10 overflow-hidden">
+                      <div
+                        className="h-full bg-gradient-to-l from-[#f3d99a] to-[#b48a42] transition-all duration-200"
+                        style={{
+                          width: `${Math.min(
+                            100,
+                            Math.round((batchProgress.completed / Math.max(1, batchProgress.total)) * 100)
+                          )}%`,
+                        }}
+                      />
                     </div>
                   </div>
                 ) : null}
@@ -920,11 +1269,11 @@ export function AdminModal({
                     <Upload className="w-4 h-4" />
                     <span>
                       {isProcessingBatch
-                        ? 'جارٍ ضغط وتشفير ودمج الفيديوهات...'
+                        ? 'جارٍ الرفع والدمج السريع...'
                         : pendingCount > 1
-                          ? `ضغط ودمج (${pendingCount}) فيديو داخل الكود`
+                          ? `رفع ودمج فوري (${pendingCount.toLocaleString()}) فيديو`
                           : pendingCount === 1
-                            ? 'ضغط ودمج الفيديو داخل الكود'
+                            ? 'رفع ودمج الفيديو داخل الكود'
                             : 'اختر الفيديوهات للبدء'}
                     </span>
                   </button>
@@ -934,6 +1283,7 @@ export function AdminModal({
                       type="button"
                       onClick={() => {
                         cancelBatchRef.current = true;
+                        abortControllerRef.current?.abort();
                       }}
                       className="inline-flex items-center gap-1.5 py-3 px-4 rounded-[11px] border border-[#b91c1c] bg-[#7f1d1d] hover:bg-[#991b1b] text-white text-sm font-bold cursor-pointer whitespace-nowrap"
                     >
@@ -960,6 +1310,23 @@ export function AdminModal({
                       <button
                         type="button"
                         disabled={isBusy}
+                        onClick={() => {
+                          setIsBulkRenameOpen((prev) => !prev);
+                          setEditingId(null);
+                        }}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-bold transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50 ${
+                          isBulkRenameOpen
+                            ? 'bg-[#2b2214] border-[#d8b56b] text-[#f3d99a]'
+                            : 'bg-[#1f1e26] hover:bg-[#2a2833] border-[#735a32] text-[#f3d99a]'
+                        }`}
+                      >
+                        <Tag className="w-3.5 h-3.5" />
+                        <span>{isBulkRenameOpen ? 'إغلاق التسمية' : 'تعيين أسماء الملفات'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={isBusy}
                         onClick={handleRecompressAll}
                         className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#1f1e26] hover:bg-[#2a2833] border border-white/15 text-[#e8d6af] text-xs font-bold transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
                       >
@@ -979,6 +1346,163 @@ export function AdminModal({
                     </div>
                   ) : null}
                 </div>
+
+                {isBulkRenameOpen && gifts.length > 0 ? (
+                  <div className="rounded-xl border border-[#735a32] bg-[#191612] p-3.5 flex flex-col gap-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-xs font-bold text-[#f3d99a]">
+                        تعيين أسماء الملفات المرفوعة وحفظها في الكود
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setBulkRenameTab('quick')}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
+                            bulkRenameTab === 'quick'
+                              ? 'bg-[#2b2214] border-[#d8b56b] text-[#f3d99a]'
+                              : 'bg-[#101015] border-white/10 text-[#a49d94] hover:text-white'
+                          }`}
+                        >
+                          اسم مختلف لكل ملف
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setBulkRenameTab('pattern')}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
+                            bulkRenameTab === 'pattern'
+                              ? 'bg-[#2b2214] border-[#d8b56b] text-[#f3d99a]'
+                              : 'bg-[#101015] border-white/10 text-[#a49d94] hover:text-white'
+                          }`}
+                        >
+                          تسمية تلقائية للكل
+                        </button>
+                      </div>
+                    </div>
+
+                    {bulkRenameTab === 'quick' ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2.5">
+                        <p className="text-xs text-[#cfc6b8] m-0">
+                          اكتب الاسم الجديد مباشرة داخل خانة كل ملف بالأسفل ثم اضغط حفظ لتحديث جميع الملفات دفعة واحدة.
+                        </p>
+                        <div className="flex items-center gap-2 shrink-0">
+                          {quickChangedCount > 0 ? (
+                            <button
+                              type="button"
+                              disabled={isBulkRenaming}
+                              onClick={() => setQuickDraftNames({})}
+                              className="px-2.5 py-1.5 rounded-lg border border-white/15 bg-[#1f1e26] hover:bg-[#2a2833] text-xs font-bold text-[#d1c8ba] cursor-pointer"
+                            >
+                              تراجع
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            disabled={isBulkRenaming || quickChangedCount === 0}
+                            onClick={handleSaveQuickNames}
+                            className="gold-btn inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-extrabold cursor-pointer disabled:opacity-50"
+                          >
+                            <Save className="w-3.5 h-3.5" />
+                            <span>
+                              {isBulkRenaming
+                                ? 'جارٍ الحفظ...'
+                                : quickChangedCount > 0
+                                  ? `حفظ جميع الأسماء (${quickChangedCount})`
+                                  : 'حفظ جميع الأسماء'}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex flex-col gap-2.5">
+                        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                          <input
+                            type="text"
+                            maxLength={80}
+                            value={bulkBaseName}
+                            disabled={isBulkRenaming}
+                            onChange={(e) => setBulkBaseName(e.target.value)}
+                            placeholder="اكتب الاسم الأساسي (مثال: هدية ملكية)"
+                            className="sm:col-span-5 bg-[#0d0d12] text-white placeholder:text-[#746e66] border border-white/15 focus:border-[#d8b56b] focus:outline-none rounded-lg px-3 py-2 text-xs font-semibold"
+                          />
+                          <select
+                            value={bulkScope}
+                            disabled={isBulkRenaming}
+                            onChange={(e) =>
+                              setBulkScope(
+                                e.target.value === 'all' ? 'all' : normalizeSection(e.target.value)
+                              )
+                            }
+                            aria-label="نطاق التسمية"
+                            className="sm:col-span-4 bg-[#0d0d12] text-[#f3d99a] border border-white/15 focus:border-[#d8b56b] focus:outline-none rounded-lg px-2.5 py-2 text-xs font-bold"
+                          >
+                            <option value="all">جميع الملفات ({gifts.length})</option>
+                            {STORE_SECTIONS.map((s) => (
+                              <option key={s.id} value={s.id}>
+                                قسم {s.label} ({sectionCounts[s.id]})
+                              </option>
+                            ))}
+                          </select>
+                          <div className="sm:col-span-3 flex items-center gap-2 bg-[#0d0d12] border border-white/15 rounded-lg px-2.5 py-1.5">
+                            <label className="inline-flex items-center gap-1.5 text-[11px] text-[#d1c8ba] cursor-pointer select-none whitespace-nowrap">
+                              <input
+                                type="checkbox"
+                                checked={bulkUseNumbering}
+                                disabled={isBulkRenaming}
+                                onChange={(e) => setBulkUseNumbering(e.target.checked)}
+                                className="accent-[#d8b56b]"
+                              />
+                              <span>ترقيم من</span>
+                            </label>
+                            <input
+                              type="number"
+                              min="1"
+                              max="999999"
+                              value={bulkStartNumber}
+                              disabled={!bulkUseNumbering || isBulkRenaming}
+                              onChange={(e) => setBulkStartNumber(e.target.value)}
+                              aria-label="بداية الترقيم"
+                              className="w-14 bg-[#16151c] text-white border border-white/15 rounded px-1.5 py-0.5 text-xs tabular-nums disabled:opacity-40"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="text-[11px] text-[#a49d94]">
+                            {bulkBaseName.trim() ? (
+                              <>
+                                معاينة:{' '}
+                                <span className="text-[#f3d99a] font-semibold">
+                                  {bulkUseNumbering
+                                    ? `${bulkBaseName.trim()} ${Math.max(1, Math.floor(Number(bulkStartNumber) || 1))} · ${bulkBaseName.trim()} ${Math.max(1, Math.floor(Number(bulkStartNumber) || 1)) + 1} · ${bulkBaseName.trim()} ${Math.max(1, Math.floor(Number(bulkStartNumber) || 1)) + 2}`
+                                    : bulkBaseName.trim()}
+                                </span>
+                              </>
+                            ) : (
+                              'سيتم تطبيق الاسم على كل الملفات داخل النطاق المختار فورًا.'
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            disabled={
+                              isBulkRenaming ||
+                              !bulkBaseName.trim() ||
+                              bulkPatternTargetCount === 0
+                            }
+                            onClick={handleApplyPatternRename}
+                            className="gold-btn inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-extrabold cursor-pointer whitespace-nowrap disabled:opacity-50"
+                          >
+                            <Save className="w-3.5 h-3.5" />
+                            <span>
+                              {isBulkRenaming
+                                ? 'جارٍ التسمية...'
+                                : `تطبيق على ${bulkPatternTargetCount.toLocaleString()} ملف`}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ) : null}
 
                 <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
                   <button
@@ -1014,21 +1538,48 @@ export function AdminModal({
                   </p>
                 ) : (
                   <div className="flex flex-col gap-2">
-                    {filteredPublished.map((g) => {
+                    {filteredPublished.slice(0, visiblePublishedLimit).map((g, idx) => {
                       const isConfirming = confirmDeleteId === g.id;
                       const isDeleting = deletingId === g.id;
                       const isEditing = editingId === g.id;
                       const isShowingCode = codePreviewId === g.id && codePreview;
                       const secLabel = STORE_SECTION_MAP[normalizeSection(g.section)].label;
+                      const isQuickRenameMode = isBulkRenameOpen && bulkRenameTab === 'quick';
+                      const quickValue = quickDraftNames[g.id] ?? g.name;
+                      const quickDirty =
+                        quickDraftNames[g.id] !== undefined &&
+                        quickDraftNames[g.id].trim() !== g.name;
 
                       return (
                         <div
                           key={g.id}
-                          className="rounded-[10px] bg-[#0e0e13] border border-white/10 overflow-hidden"
+                          className={`rounded-[10px] bg-[#0e0e13] border overflow-hidden ${
+                            quickDirty ? 'border-[#d8b56b]' : 'border-white/10'
+                          }`}
                         >
                           <div className="flex items-center justify-between gap-3 p-2.5">
-                            <div className="min-w-0">
-                              <div className="font-bold text-sm text-[#f7f2e8] truncate">{g.name}</div>
+                            <div className="min-w-0 flex-1">
+                              {isQuickRenameMode ? (
+                                <div className="flex items-center gap-2 mb-1">
+                                  <span className="text-[11px] text-[#8e887f] tabular-nums w-6 shrink-0">
+                                    #{idx + 1}
+                                  </span>
+                                  <input
+                                    type="text"
+                                    maxLength={100}
+                                    value={quickValue}
+                                    disabled={isBulkRenaming}
+                                    onChange={(e) => {
+                                      const val = e.target.value;
+                                      setQuickDraftNames((prev) => ({ ...prev, [g.id]: val }));
+                                    }}
+                                    aria-label={`اسم الملف ${idx + 1}`}
+                                    className="w-full bg-[#15141b] text-white border border-white/15 focus:border-[#d8b56b] focus:outline-none rounded-md px-2.5 py-1 text-sm font-bold"
+                                  />
+                                </div>
+                              ) : (
+                                <div className="font-bold text-sm text-[#f7f2e8] truncate">{g.name}</div>
+                              )}
                               <div className="text-xs text-[#a49d94] flex flex-wrap items-center gap-1.5">
                                 <span className="text-[#d8b56b] font-semibold">{secLabel}</span>
                                 {g.category ? (
@@ -1193,6 +1744,15 @@ export function AdminModal({
                         </div>
                       );
                     })}
+                    {filteredPublished.length > visiblePublishedLimit ? (
+                      <button
+                        type="button"
+                        onClick={() => setVisiblePublishedLimit((prev) => prev + 40)}
+                        className="w-full py-2.5 rounded-lg border border-white/15 bg-[#16151c] hover:bg-[#22202b] text-xs font-bold text-[#f3d99a] cursor-pointer"
+                      >
+                        عرض 40 عنصر إضافي (المتبقي {(filteredPublished.length - visiblePublishedLimit).toLocaleString()})
+                      </button>
+                    ) : null}
                   </div>
                 )}
               </div>

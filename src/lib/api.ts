@@ -1,6 +1,7 @@
 import type { CompressionLevel, GiftItem, StoreSection, VideoFormatMode } from '../data/gifts';
 
 export interface AdminStatus {
+  adminEnabled: boolean;
   configured: boolean;
   needsSetup: boolean;
   envManaged: boolean;
@@ -15,13 +16,20 @@ export interface GiftCodePreview {
   snippet: string;
 }
 
-export async function fetchGifts(): Promise<GiftItem[]> {
+export async function fetchGifts(): Promise<{ gifts: GiftItem[]; adminEnabled: boolean }> {
   const res = await fetch('/api/gifts', { cache: 'no-store' });
-  const data = (await res.json().catch(() => ({}))) as { gifts?: GiftItem[]; error?: string };
+  const data = (await res.json().catch(() => ({}))) as {
+    gifts?: GiftItem[];
+    adminEnabled?: boolean;
+    error?: string;
+  };
   if (!res.ok) {
     throw new Error(data.error || 'تعذر تحميل المعرض.');
   }
-  return Array.isArray(data.gifts) ? data.gifts : [];
+  return {
+    gifts: Array.isArray(data.gifts) ? data.gifts : [],
+    adminEnabled: Boolean(data.adminEnabled),
+  };
 }
 
 export async function fetchAdminStatus(token: string | null): Promise<AdminStatus> {
@@ -134,6 +142,112 @@ export interface UploadGiftResult {
   gifts: GiftItem[];
 }
 
+export interface BatchGiftItemInput {
+  name: string;
+  price: string;
+  category: string;
+  section: StoreSection;
+  file: File;
+}
+
+export interface BatchUploadResult {
+  added: GiftItem[];
+  failed: Array<{ index: number; fileName: string; error: string }>;
+  totalCount: number;
+}
+
+export function uploadAndEmbedGiftBatch(
+  items: BatchGiftItemInput[],
+  options: {
+    section: StoreSection;
+    category: string;
+    price: string;
+    formatMode: VideoFormatMode;
+    compressionLevel: CompressionLevel;
+  },
+  token: string,
+  onProgress?: (percent: number, phase: 'uploading' | 'processing') => void,
+  signal?: AbortSignal
+): Promise<BatchUploadResult> {
+  return new Promise((resolve, reject) => {
+    const formData = new FormData();
+    formData.append('section', options.section);
+    formData.append('category', options.category);
+    formData.append('price', options.price);
+    formData.append('formatMode', options.formatMode);
+    formData.append('compressionLevel', options.compressionLevel);
+
+    const meta = items.map((item) => ({
+      name: item.name,
+      price: item.price,
+      category: item.category,
+      section: item.section,
+    }));
+    formData.append('meta', JSON.stringify(meta));
+
+    for (const item of items) {
+      formData.append('videos', item.file);
+    }
+
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/gifts/batch');
+    xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+
+    const onAbort = () => {
+      xhr.abort();
+      reject(new Error('تم إيقاف الرفع.'));
+    };
+
+    if (signal) {
+      if (signal.aborted) {
+        reject(new Error('تم إيقاف الرفع.'));
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const cleanup = () => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+
+    xhr.upload.onprogress = (event) => {
+      if (!event.lengthComputable) return;
+      const percent = Math.min(100, Math.round((event.loaded / event.total) * 100));
+      onProgress?.(percent, percent >= 100 ? 'processing' : 'uploading');
+    };
+
+    xhr.upload.onload = () => {
+      onProgress?.(100, 'processing');
+    };
+
+    xhr.onload = () => {
+      cleanup();
+      let data: Partial<BatchUploadResult> & { error?: string } = {};
+      try {
+        data = JSON.parse(xhr.responseText);
+      } catch {
+        // Ignore parse failure
+      }
+      if (xhr.status >= 200 && xhr.status < 300 && Array.isArray(data.added)) {
+        resolve({
+          added: data.added,
+          failed: Array.isArray(data.failed) ? data.failed : [],
+          totalCount: Number(data.totalCount) || data.added.length,
+        });
+      } else {
+        reject(new Error(data.error || 'تعذر رفع الدفعة.'));
+      }
+    };
+
+    xhr.onerror = () => {
+      cleanup();
+      reject(new Error('تعذر الاتصال بالخادم أثناء رفع الدفعة.'));
+    };
+
+    xhr.send(formData);
+  });
+}
+
 export function uploadAndEmbedGift(
   input: UploadGiftInput,
   token: string,
@@ -217,4 +331,44 @@ export async function updateGiftMetadata(
     throw new Error(data.error || 'تعذر تحديث البيانات.');
   }
   return data.gifts;
+}
+
+export type BulkRenamePayload =
+  | {
+      mode: 'pattern';
+      baseName: string;
+      scope: 'all' | StoreSection;
+      useNumbering: boolean;
+      startNumber: number;
+      separator?: string;
+    }
+  | {
+      mode: 'map';
+      updates: Array<{ id: string; name: string }>;
+    };
+
+export async function bulkRenameGifts(
+  payload: BulkRenamePayload,
+  token: string
+): Promise<{ gifts: GiftItem[]; updatedCount: number }> {
+  const res = await fetch('/api/gifts/bulk-rename', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    gifts?: GiftItem[];
+    updatedCount?: number;
+    error?: string;
+  };
+  if (!res.ok || !Array.isArray(data.gifts)) {
+    throw new Error(data.error || 'تعذر إعادة تسمية الملفات.');
+  }
+  return {
+    gifts: data.gifts,
+    updatedCount: Number(data.updatedCount) || 0,
+  };
 }
