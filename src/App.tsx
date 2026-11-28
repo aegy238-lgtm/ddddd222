@@ -1,62 +1,36 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Search, Settings, Upload } from 'lucide-react';
 import { AdminModal } from './components/AdminModal';
 import { GiftCard } from './components/GiftCard';
-import {
-  deleteGift,
-  getAllGifts,
-  saveGift,
-  type GiftRecord,
-} from './lib/giftStore';
+import { EMBEDDED_GIFTS, type GiftItem } from './data/gifts';
+import { fetchGifts } from './lib/api';
 
 export default function App() {
-  const [gifts, setGifts] = useState<GiftRecord[]>([]);
+  const [gifts, setGifts] = useState<GiftItem[]>(EMBEDDED_GIFTS);
   const [search, setSearch] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('الكل');
   const [isAdminOpen, setIsAdminOpen] = useState(false);
-  const [isLoading, setIsLoading] = useState(true);
+  const [adminToken, setAdminToken] = useState<string | null>(null);
+  const [isLoading, setIsLoading] = useState(EMBEDDED_GIFTS.length === 0);
   const [loadError, setLoadError] = useState<string | null>(null);
-
-  const objectUrlsRef = useRef<Record<string, string>>({});
-
-  const syncObjectUrls = useCallback((records: GiftRecord[]) => {
-    const activeIds = new Set(records.map((r) => r.id));
-
-    for (const id of Object.keys(objectUrlsRef.current)) {
-      if (!activeIds.has(id)) {
-        URL.revokeObjectURL(objectUrlsRef.current[id]);
-        delete objectUrlsRef.current[id];
-      }
-    }
-
-    for (const record of records) {
-      if (!objectUrlsRef.current[record.id] && record.video instanceof Blob) {
-        objectUrlsRef.current[record.id] = URL.createObjectURL(record.video);
-      }
-    }
-  }, []);
 
   const refreshGifts = useCallback(async () => {
     try {
       setLoadError(null);
-      const records = await getAllGifts();
-      syncObjectUrls(records);
-      setGifts(records);
+      const liveGifts = await fetchGifts();
+      setGifts(liveGifts);
     } catch (err) {
-      setLoadError(err instanceof Error ? err.message : 'تعذر تحميل الهدايا.');
+      // Fallback cleanly to statically bundled EMBEDDED_GIFTS if running purely statically
+      if (EMBEDDED_GIFTS.length === 0) {
+        setLoadError(err instanceof Error ? err.message : 'تعذر تحميل الهدايا.');
+      }
     } finally {
       setIsLoading(false);
     }
-  }, [syncObjectUrls]);
+  }, []);
 
   useEffect(() => {
     refreshGifts();
-    return () => {
-      for (const url of Object.values(objectUrlsRef.current)) {
-        URL.revokeObjectURL(url);
-      }
-      objectUrlsRef.current = {};
-    };
   }, [refreshGifts]);
 
   const categories = useMemo(() => {
@@ -84,26 +58,6 @@ export default function App() {
       return [g.name, g.category].some((field) => (field || '').toLowerCase().includes(q));
     });
   }, [gifts, search, selectedCategory]);
-
-  const handlePublishGift = useCallback(
-    async (record: GiftRecord) => {
-      await saveGift(record);
-      await refreshGifts();
-    },
-    [refreshGifts]
-  );
-
-  const handleDeleteGift = useCallback(
-    async (id: string) => {
-      await deleteGift(id);
-      if (objectUrlsRef.current[id]) {
-        URL.revokeObjectURL(objectUrlsRef.current[id]);
-        delete objectUrlsRef.current[id];
-      }
-      await refreshGifts();
-    },
-    [refreshGifts]
-  );
 
   return (
     <div className="min-h-screen flex flex-col">
@@ -214,11 +168,7 @@ export default function App() {
         ) : filteredGifts.length > 0 ? (
           <section className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3 sm:gap-4 mb-10">
             {filteredGifts.map((gift) => (
-              <GiftCard
-                key={gift.id}
-                gift={gift}
-                videoUrl={objectUrlsRef.current[gift.id] || ''}
-              />
+              <GiftCard key={gift.id} gift={gift} />
             ))}
           </section>
         ) : (
@@ -250,8 +200,9 @@ export default function App() {
         isOpen={isAdminOpen}
         onClose={() => setIsAdminOpen(false)}
         gifts={gifts}
-        onPublish={handlePublishGift}
-        onDelete={handleDeleteGift}
+        adminToken={adminToken}
+        onAuthChange={setAdminToken}
+        onGiftsUpdated={setGifts}
       />
     </div>
   );
